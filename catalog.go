@@ -502,6 +502,9 @@ func ProviderOptionsForIntelligence(provider ProviderID, modelID string, level I
 	if lvl == IntelligenceStandard {
 		return nil
 	}
+	if m, ok := FindModel(provider, modelID); ok && !m.SupportsThinking {
+		return nil
+	}
 
 	switch provider {
 	case ProviderOpenAI:

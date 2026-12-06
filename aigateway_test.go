@@ -1,14 +1,19 @@
 package aigateway_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	laravel "go.laravel.com"
 	"go.laravel.com/config"
@@ -383,5 +388,522 @@ func TestMultiProviderRealHTTPStreamingAndLaravelRoute(t *testing.T) {
 		if !strings.Contains(sseBody, want) {
 			t.Fatalf("missing %q in SSE body:\n%s", want, sseBody)
 		}
+	}
+}
+
+func TestSecurityRedactionRedirectsAndErrorPropagation(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// 1. Structured logging & JSON serialization must never leak API keys.
+	cfg := aigateway.Config{OpenAIAPIKey: "sk-super-secret-cfg"}
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+	rp := aigateway.ResolvedProvider{
+		Provider: aigateway.ProviderOpenAI,
+		ModelID:  "gpt-5.4",
+		APIKey:   "sk-super-secret-resolved",
+	}
+	var nilStatic *aigateway.StaticKeyResolver
+	staticRes := nilStatic.WithKey(aigateway.ProviderOpenAI, "sk-super-secret-static")
+	if k, err := staticRes.ResolveKey(ctx, "", aigateway.ProviderOpenAI); err != nil || k != "sk-super-secret-static" {
+		t.Fatalf("nilStatic.WithKey resolve = (%q, %v)", k, err)
+	}
+	logger.Info("check", "cfg", cfg, "rp", rp, "static", staticRes)
+	for _, secret := range []string{"sk-super-secret-cfg", "sk-super-secret-resolved", "sk-super-secret-static"} {
+		if strings.Contains(logBuf.String(), secret) {
+			t.Fatalf("slog leaked secret %q: %s", secret, logBuf.String())
+		}
+	}
+	rpJSON, err := json.Marshal(rp)
+	if err != nil || strings.Contains(string(rpJSON), "sk-super-secret-resolved") {
+		t.Fatalf("ResolvedProvider.MarshalJSON leaked secret: %s (err=%v)", rpJSON, err)
+	}
+
+	// 2. Default HTTP client must not follow 3xx redirects or forward credentials.
+	var targetHits atomic.Int32
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"leaked"}}]}`))
+	}))
+	t.Cleanup(targetSrv.Close)
+
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, targetSrv.URL+"/steal", http.StatusFound)
+	}))
+	t.Cleanup(redirectSrv.Close)
+
+	gwRedirect := aigateway.NewGateway(aigateway.Config{
+		OpenAIAPIKey:  "sk-secret-redirect-test",
+		OpenAIBaseURL: redirectSrv.URL,
+	})
+	_, err = gwRedirect.Chat(ctx, aigateway.ChatRequest{
+		Provider: aigateway.ProviderOpenAI,
+		Messages: []aigateway.Message{aigateway.UserMessage("hi")},
+	})
+	var gwErr *aigateway.Error
+	if !errors.As(err, &gwErr) || gwErr.Kind != aigateway.ErrKindProviderAPI || gwErr.HTTPStatusCode != http.StatusFound {
+		t.Fatalf("redirect Chat err = %v, want ErrKindProviderAPI HTTP 302", err)
+	}
+	if targetHits.Load() != 0 {
+		t.Fatalf("redirect target was contacted %d times, want 0", targetHits.Load())
+	}
+
+	// 3. Invalid DefaultProvider and failing KeyResolver propagate errors instead of silently falling back.
+	badDefCfg := aigateway.Config{
+		OpenAIAPIKey:    "sk-test",
+		DefaultProvider: "nonexistent-provider",
+	}
+	if _, err := aigateway.ResolveProvider(ctx, aigateway.NewEnvKeyResolver(badDefCfg), badDefCfg, "", aigateway.ProviderSelection{}); !errors.Is(err, aigateway.ErrUnsupportedProvider) {
+		t.Fatalf("ResolveProvider invalid DefaultProvider err = %v, want ErrUnsupportedProvider", err)
+	}
+	gwBadDef := aigateway.NewGateway(badDefCfg)
+	if _, err := gwBadDef.Chat(ctx, aigateway.ChatRequest{Messages: []aigateway.Message{aigateway.UserMessage("hi")}}); !errors.Is(err, aigateway.ErrUnsupportedProvider) {
+		t.Fatalf("Chat invalid DefaultProvider err = %v, want ErrUnsupportedProvider", err)
+	}
+
+	failingResolver := aigateway.KeyResolverFunc(func(context.Context, string, aigateway.ProviderID) (string, error) {
+		return "", errors.New("vault unavailable")
+	})
+	gwFailRes := aigateway.NewGateway(aigateway.Config{
+		KeyResolver:          failingResolver,
+		MockWhenUnconfigured: true,
+	})
+	if _, err := gwFailRes.Chat(ctx, aigateway.ChatRequest{Messages: []aigateway.Message{aigateway.UserMessage("hi")}}); !errors.Is(err, aigateway.ErrKeyResolver) {
+		t.Fatalf("Chat failing KeyResolver err = %v, want ErrKeyResolver", err)
+	}
+
+	// 4. Cross-provider fallback model ID is replaced with chosen provider's default model.
+	onlyOpenAI := aigateway.Config{OpenAIAPIKey: "sk-openai-only"}
+	res, err := aigateway.ResolveProvider(ctx, aigateway.NewEnvKeyResolver(onlyOpenAI), onlyOpenAI, "", aigateway.ProviderSelection{
+		ModelID: "claude-sonnet-4-20250514",
+	})
+	if err != nil {
+		t.Fatalf("ResolveProvider cross-provider model err = %v", err)
+	}
+	if res.Provider != aigateway.ProviderOpenAI || res.ModelID != aigateway.DefaultModel(aigateway.ProviderOpenAI) {
+		t.Fatalf("ResolveProvider cross-provider = (%s, %s), want (openai, %s)", res.Provider, res.ModelID, aigateway.DefaultModel(aigateway.ProviderOpenAI))
+	}
+
+	// 5. Gemini model path segments are escaped so "/" or "?" cannot escape /models/<model>:generateContent.
+	var gotRawPath, gotRawQuery string
+	gemSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotRawPath = r.URL.EscapedPath()
+		gotRawQuery = r.URL.RawQuery
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}`))
+	}))
+	t.Cleanup(gemSrv.Close)
+
+	gwGem := aigateway.NewGateway(aigateway.Config{
+		GeminiAPIKey:  "gem-key",
+		GeminiBaseURL: gemSrv.URL,
+	})
+	if _, err := gwGem.Chat(ctx, aigateway.ChatRequest{
+		Provider: aigateway.ProviderGemini,
+		Model:    "../evil?foo=bar",
+		Messages: []aigateway.Message{aigateway.UserMessage("hi")},
+	}); err != nil {
+		t.Fatalf("Gemini escaped Chat: %v", err)
+	}
+	if !strings.Contains(gotRawPath, "%2F") || !strings.Contains(gotRawPath, "%3F") || gotRawQuery != "" {
+		t.Fatalf("Gemini path was not safely escaped: rawPath=%q rawQuery=%q", gotRawPath, gotRawQuery)
+	}
+}
+
+func TestProviderPayloadFixesAndCatalogThinkingGuard(t *testing.T) {
+	t.Parallel()
+
+	// 1. Catalog SupportsThinking == false guard prevents reasoning options on gpt-5.4-mini.
+	if opt := aigateway.ProviderOptionsForIntelligence(aigateway.ProviderOpenAI, "gpt-5.4-mini", aigateway.IntelligenceMedium); opt != nil {
+		t.Fatalf("expected nil thinking options for non-thinking gpt-5.4-mini, got %+v", opt)
+	}
+
+	// 2. OpenAI reasoning payload uses max_completion_tokens and omits temperature & max_tokens.
+	temp := 0.7
+	maxTok := uint32(512)
+	openaiReason := aigateway.BuildProviderPayload(aigateway.ChatRequest{
+		Provider:     aigateway.ProviderOpenAI,
+		Model:        "gpt-5.4",
+		Intelligence: aigateway.IntelligenceHigh,
+		Temperature:  &temp,
+		MaxTokens:    &maxTok,
+		Messages:     []aigateway.Message{aigateway.UserMessage("solve")},
+	}, false)
+	if _, hasTemp := openaiReason["temperature"]; hasTemp {
+		t.Fatalf("reasoning OpenAI payload should omit temperature: %+v", openaiReason)
+	}
+	if _, hasOld := openaiReason["max_tokens"]; hasOld {
+		t.Fatalf("reasoning OpenAI payload should omit max_tokens: %+v", openaiReason)
+	}
+	if got := openaiReason["max_completion_tokens"]; got != uint32(512) {
+		t.Fatalf("reasoning OpenAI max_completion_tokens = %v, want 512", got)
+	}
+	if got := openaiReason["reasoning_effort"]; got != "high" {
+		t.Fatalf("reasoning_effort = %v, want high", got)
+	}
+
+	// Non-reasoning OpenAI model keeps temperature and max_tokens.
+	openaiStd := aigateway.BuildProviderPayload(aigateway.ChatRequest{
+		Provider:    aigateway.ProviderOpenAI,
+		Model:       "gpt-4.1",
+		Temperature: &temp,
+		MaxTokens:   &maxTok,
+		Messages:    []aigateway.Message{aigateway.UserMessage("hi")},
+	}, false)
+	if openaiStd["temperature"] != 0.7 || openaiStd["max_tokens"] != uint32(512) {
+		t.Fatalf("non-reasoning OpenAI payload = %+v", openaiStd)
+	}
+
+	// 3. Anthropic honors MaxTokens < 4096 when thinking is off and defaults nil tool arguments to {}.
+	smallMax := uint32(256)
+	antStd := aigateway.BuildProviderPayload(aigateway.ChatRequest{
+		Provider:     aigateway.ProviderAnthropic,
+		Model:        "claude-sonnet-4-20250514",
+		Intelligence: aigateway.IntelligenceStandard,
+		MaxTokens:    &smallMax,
+		Messages: []aigateway.Message{
+			aigateway.UserMessage("run"),
+			{Role: aigateway.RoleAssistant, ToolCalls: []aigateway.ToolCall{{ID: "t1", Name: "noop", Arguments: nil}}},
+		},
+	}, false)
+	if antStd["max_tokens"] != uint32(256) {
+		t.Fatalf("Anthropic standard max_tokens = %v, want 256", antStd["max_tokens"])
+	}
+	antMsgs := antStd["messages"].([]map[string]any)
+	antBlocks := antMsgs[1]["content"].([]map[string]any)
+	if inp, ok := antBlocks[0]["input"].(map[string]any); !ok || inp == nil {
+		t.Fatalf("Anthropic nil tool_use input was not defaulted to {}: %#v", antBlocks[0]["input"])
+	}
+
+	// 4. Gemini: non-object tool response wrapped, empty ToolName inferred from ToolCallID, empty assistant skipped, maxOutputTokens > thinkingBudget.
+	gemPayload := aigateway.BuildProviderPayload(aigateway.ChatRequest{
+		Provider:     aigateway.ProviderGemini,
+		Model:        "gemini-2.5-flash-preview-05-20",
+		Intelligence: aigateway.IntelligenceLow,
+		MaxTokens:    &smallMax,
+		Messages: []aigateway.Message{
+			aigateway.UserMessage("run"),
+			{Role: aigateway.RoleAssistant}, // empty turn must be skipped
+			{Role: aigateway.RoleAssistant, ToolCalls: []aigateway.ToolCall{{ID: "call_42", Name: "list_items", Arguments: nil}}},
+			{Role: aigateway.RoleTool, ToolCallID: "call_42", Content: `[1,2,3]`},
+		},
+	}, false)
+	contents := gemPayload["contents"].([]map[string]any)
+	if len(contents) != 3 {
+		t.Fatalf("Gemini contents len = %d, want 3 (empty assistant skipped): %+v", len(contents), contents)
+	}
+	modelParts := contents[1]["parts"].([]map[string]any)
+	fc := modelParts[0]["functionCall"].(map[string]any)
+	if args, ok := fc["args"].(map[string]any); !ok || args == nil {
+		t.Fatalf("Gemini nil functionCall args not defaulted to {}: %#v", fc["args"])
+	}
+	toolParts := contents[2]["parts"].([]map[string]any)
+	fr := toolParts[0]["functionResponse"].(map[string]any)
+	if fr["name"] != "list_items" {
+		t.Fatalf("Gemini functionResponse.name = %v, want list_items", fr["name"])
+	}
+	respObj, ok := fr["response"].(map[string]any)
+	if !ok {
+		t.Fatalf("Gemini functionResponse.response must be JSON object, got %T (%#v)", fr["response"], fr["response"])
+	}
+	if _, hasResult := respObj["result"]; !hasResult {
+		t.Fatalf("Gemini wrapped array response missing result key: %+v", respObj)
+	}
+	genCfg := gemPayload["generationConfig"].(map[string]any)
+	if maxOut, _ := genCfg["maxOutputTokens"].(uint32); maxOut <= 2000 {
+		t.Fatalf("Gemini maxOutputTokens = %v, want > 2000 thinkingBudget", genCfg["maxOutputTokens"])
+	}
+}
+
+type failingResponseWriter struct {
+	hdr http.Header
+}
+
+func (w *failingResponseWriter) Header() http.Header {
+	if w.hdr == nil {
+		w.hdr = make(http.Header)
+	}
+	return w.hdr
+}
+func (w *failingResponseWriter) WriteHeader(int)           {}
+func (w *failingResponseWriter) Write([]byte) (int, error) { return 0, errors.New("client disconnected") }
+
+func TestStreamErrorHandlingBoundsDisconnectAndUIAccumulator(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// 1. StreamChat stops promptly on [DONE] without hanging for EOF, handles in-band SSE errors,
+	//    rejects malformed tool JSON, and separates omitted-index OpenAI tool calls.
+	var disconnectedUpstream atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		switch r.URL.Path {
+		case "/done-no-eof/chat/completions":
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"done-fast\"}}]}\n\n")
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+			if flusher != nil {
+				flusher.Flush()
+			}
+			// Keep connection open until client closes it (proves [DONE] breaks the loop immediately).
+			select {
+			case <-r.Context().Done():
+			case <-time.After(3 * time.Second):
+			}
+		case "/inband-err/chat/completions":
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n")
+			_, _ = io.WriteString(w, "data: {\"error\":{\"message\":\"rate limited\"}}\n\n")
+		case "/anthropic-err/messages":
+			_, _ = io.WriteString(w, "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"overloaded\"}}\n\n")
+		case "/bad-tool-json/chat/completions":
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"search\",\"arguments\":\"{\\\"q\\\":\"}}]}}]}\n\n")
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		case "/omitted-idx/chat/completions":
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"fnA\",\"arguments\":\"{\\\"a\\\":1}\"}}]}}]}\n\n")
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"c2\",\"function\":{\"name\":\"fnB\",\"arguments\":\"{\\\"b\\\":2}\"}}]}}]}\n\n")
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		case "/malformed-nonstream/chat/completions":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"tool_calls":[{"id":"c1","function":{"name":"bad","arguments":"{broken"}}]},"finish_reason":"tool_calls"}]}`)
+		case "/disconnect/chat/completions":
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"chunk1\"}}]}\n\n")
+			if flusher != nil {
+				flusher.Flush()
+			}
+			select {
+			case <-r.Context().Done():
+				disconnectedUpstream.Store(true)
+			case <-time.After(3 * time.Second):
+			}
+		case "/oversized-sse/chat/completions":
+			chunk := strings.Repeat("a", 60*1024)
+			for range 40 { // ~2.4 MiB across multi-line data: frames
+				_, _ = io.WriteString(w, "data: "+chunk+"\n")
+			}
+			_, _ = io.WriteString(w, "\n")
+		case "/too-many-tools/chat/completions":
+			for i := range 70 {
+				_, _ = fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":%d,\"id\":\"c%d\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]}}]}\n\n", i, i)
+			}
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	// 1a. [DONE] stops promptly without waiting for 3s server hold.
+	start := time.Now()
+	gwDone := aigateway.NewGateway(aigateway.Config{OpenAIAPIKey: "sk-test", OpenAIBaseURL: srv.URL + "/done-no-eof"})
+	evCh, err := gwDone.StreamChat(ctx, aigateway.ChatRequest{Provider: aigateway.ProviderOpenAI, Messages: []aigateway.Message{aigateway.UserMessage("hi")}})
+	if err != nil {
+		t.Fatalf("done-no-eof StreamChat: %v", err)
+	}
+	var gotText string
+	var sawDone bool
+	for ev := range evCh {
+		if ev.Type == aigateway.EventTextDelta {
+			gotText += ev.Delta
+		}
+		if ev.Type == aigateway.EventDone {
+			sawDone = true
+		}
+	}
+	if gotText != "done-fast" || !sawDone || time.Since(start) > 1500*time.Millisecond {
+		t.Fatalf("done-no-eof text=%q sawDone=%v elapsed=%v", gotText, sawDone, time.Since(start))
+	}
+
+	// 1b. In-band OpenAI & Anthropic SSE errors emit EventError and NO EventDone; StreamUIChunks finishes with FinishReason="error".
+	gwErrStream := aigateway.NewGateway(aigateway.Config{OpenAIAPIKey: "sk-test", OpenAIBaseURL: srv.URL + "/inband-err"})
+	uiCh, err := gwErrStream.StreamUIChunks(ctx, aigateway.ChatRequest{Provider: aigateway.ProviderOpenAI, Messages: []aigateway.Message{aigateway.UserMessage("hi")}}, "m_err")
+	if err != nil {
+		t.Fatalf("inband-err StreamUIChunks: %v", err)
+	}
+	var sawUIErr bool
+	var finishReason string
+	for ch := range uiCh {
+		if ch.Type == "error" && strings.Contains(ch.ErrorText, "rate limited") {
+			sawUIErr = true
+		}
+		if ch.Type == "finish" {
+			finishReason = ch.FinishReason
+		}
+	}
+	if !sawUIErr || finishReason != "error" {
+		t.Fatalf("inband-err UI stream sawUIErr=%v finishReason=%q, want true / error", sawUIErr, finishReason)
+	}
+
+	gwAntErr := aigateway.NewGateway(aigateway.Config{AnthropicAPIKey: "sk-ant", AnthropicBaseURL: srv.URL + "/anthropic-err"})
+	antEv, err := gwAntErr.StreamChat(ctx, aigateway.ChatRequest{Provider: aigateway.ProviderAnthropic, Messages: []aigateway.Message{aigateway.UserMessage("hi")}})
+	if err != nil {
+		t.Fatalf("anthropic-err StreamChat: %v", err)
+	}
+	var antSawErr, antSawDone bool
+	for ev := range antEv {
+		if ev.Type == aigateway.EventError && ev.Err != nil && strings.Contains(ev.Err.Error(), "overloaded") {
+			antSawErr = true
+		}
+		if ev.Type == aigateway.EventDone {
+			antSawDone = true
+		}
+	}
+	if !antSawErr || antSawDone {
+		t.Fatalf("anthropic-err sawErr=%v sawDone=%v, want true/false", antSawErr, antSawDone)
+	}
+
+	// 1c. Malformed tool JSON in stream & non-streaming returns error instead of empty args {}.
+	gwBadTool := aigateway.NewGateway(aigateway.Config{OpenAIAPIKey: "sk-test", OpenAIBaseURL: srv.URL + "/bad-tool-json"})
+	badEv, err := gwBadTool.StreamChat(ctx, aigateway.ChatRequest{Provider: aigateway.ProviderOpenAI, Messages: []aigateway.Message{aigateway.UserMessage("hi")}})
+	if err != nil {
+		t.Fatalf("bad-tool-json StreamChat: %v", err)
+	}
+	var badSawErr, badSawTool, badSawDone bool
+	for ev := range badEv {
+		switch ev.Type {
+		case aigateway.EventError:
+			badSawErr = true
+		case aigateway.EventToolCall:
+			badSawTool = true
+		case aigateway.EventDone:
+			badSawDone = true
+		}
+	}
+	if !badSawErr || badSawTool || badSawDone {
+		t.Fatalf("bad-tool-json sawErr=%v sawTool=%v sawDone=%v, want true/false/false", badSawErr, badSawTool, badSawDone)
+	}
+
+	gwBadNonStream := aigateway.NewGateway(aigateway.Config{OpenAIAPIKey: "sk-test", OpenAIBaseURL: srv.URL + "/malformed-nonstream"})
+	if _, err := gwBadNonStream.Chat(ctx, aigateway.ChatRequest{Provider: aigateway.ProviderOpenAI, Messages: []aigateway.Message{aigateway.UserMessage("hi")}}); !errors.Is(err, aigateway.ErrProviderAPI) {
+		t.Fatalf("malformed non-stream tool JSON err = %v, want ErrProviderAPI", err)
+	}
+
+	// 1d. Omitted index in OpenAI-compatible tool_calls separates distinct tool IDs cleanly.
+	gwOmit := aigateway.NewGateway(aigateway.Config{OpenAIAPIKey: "sk-test", OpenAIBaseURL: srv.URL + "/omitted-idx"})
+	omitEv, err := gwOmit.StreamChat(ctx, aigateway.ChatRequest{Provider: aigateway.ProviderOpenAI, Messages: []aigateway.Message{aigateway.UserMessage("hi")}})
+	if err != nil {
+		t.Fatalf("omitted-idx StreamChat: %v", err)
+	}
+	var tools []aigateway.ToolCall
+	for ev := range omitEv {
+		if ev.Type == aigateway.EventToolCall && ev.ToolCall != nil {
+			tools = append(tools, *ev.ToolCall)
+		}
+	}
+	if len(tools) != 2 || tools[0].Name != "fnA" || tools[1].Name != "fnB" {
+		t.Fatalf("omitted-idx tools = %+v, want [fnA, fnB]", tools)
+	}
+
+	// 1e. Oversized multi-line SSE event and excessive pending tool calls emit EventError and terminate cleanly.
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{name: "oversized-sse", path: "/oversized-sse"},
+		{name: "too-many-tools", path: "/too-many-tools"},
+	} {
+		gwLim := aigateway.NewGateway(aigateway.Config{OpenAIAPIKey: "sk-test", OpenAIBaseURL: srv.URL + tc.path})
+		limCh, err := gwLim.StreamChat(ctx, aigateway.ChatRequest{Provider: aigateway.ProviderOpenAI, Messages: []aigateway.Message{aigateway.UserMessage("hi")}})
+		if err != nil {
+			t.Fatalf("%s StreamChat: %v", tc.name, err)
+		}
+		var sawErr, sawDone bool
+		for ev := range limCh {
+			if ev.Type == aigateway.EventError && errors.Is(ev.Err, aigateway.ErrProviderAPI) {
+				sawErr = true
+			}
+			if ev.Type == aigateway.EventDone {
+				sawDone = true
+			}
+		}
+		if !sawErr || sawDone {
+			t.Fatalf("%s sawErr=%v sawDone=%v, want true/false", tc.name, sawErr, sawDone)
+		}
+	}
+
+	// 2. StreamUIResponse cancels upstream stream context when downstream writer fails.
+	discEnv := config.NewEnv(map[string]string{
+		"APP_ENV":         "testing",
+		"APP_KEY":         "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+		"OPENAI_API_KEY":  "sk-test",
+		"OPENAI_BASE_URL": srv.URL + "/disconnect",
+	})
+	discApp, err := laravel.New(laravel.Options{
+		Config:   config.FromEnv(discEnv),
+		Env:      discEnv,
+		Packages: []laravel.Package{aigateway.New()},
+		Routes: laravel.Routes{
+			API: func(route *routing.Router, _ *config.Config) {
+				route.Post("/disc", func(r *web.Request) *web.Response {
+					gw := aigateway.From(r)
+					resp, err := gw.StreamUIResponse(r, aigateway.ChatRequest{
+						Provider: aigateway.ProviderOpenAI,
+						Messages: []aigateway.Message{aigateway.UserMessage("hi")},
+					}, "m_disc")
+					if err != nil {
+						return web.Fail(err)
+					}
+					return resp
+				})
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("discApp laravel.New: %v", err)
+	}
+	t.Cleanup(func() { _ = discApp.Close() })
+	discApp.ServeHTTP(&failingResponseWriter{}, httptest.NewRequest(http.MethodPost, "/api/disc", nil))
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for !disconnectedUpstream.Load() && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !disconnectedUpstream.Load() {
+		t.Fatalf("upstream request was not canceled after downstream writer failure")
+	}
+
+	// 3. UIMessageChunk.ToSSEFrame preserves empty delta/errorText fields.
+	emptyDeltaFrame := (aigateway.UIMessageChunk{Type: "text-delta", ID: "t0", Delta: ""}).ToSSEFrame()
+	if !strings.Contains(emptyDeltaFrame, `"delta":""`) {
+		t.Fatalf("ToSSEFrame omitted empty delta: %s", emptyDeltaFrame)
+	}
+	emptyErrFrame := (aigateway.UIMessageChunk{Type: "error", ErrorText: ""}).ToSSEFrame()
+	if !strings.Contains(emptyErrFrame, `"errorText":""`) {
+		t.Fatalf("ToSSEFrame omitted empty errorText: %s", emptyErrFrame)
+	}
+
+	// 4. UIMessageAccumulator preserves chronological order, deduplicates duplicate tool-input-available, and records approval decision.
+	acc := aigateway.NewUIMessageAccumulator()
+	acc.Push(aigateway.UIMessageChunk{Type: "text-start", ID: "t0"})
+	acc.Push(aigateway.UIMessageChunk{Type: "text-delta", ID: "t0", Delta: "Before tool."})
+	acc.Push(aigateway.UIMessageChunk{Type: "text-end", ID: "t0"})
+	acc.Push(aigateway.UIMessageChunk{Type: "tool-input-available", ToolCallID: "tc1", ToolName: "run", Input: map[string]any{"v": 1}})
+	acc.Push(aigateway.UIMessageChunk{Type: "tool-input-available", ToolCallID: "tc1", ToolName: "run", Input: map[string]any{"v": 2}})
+	acc.Push(aigateway.UIMessageChunk{Type: "tool-approval-request", ApprovalID: "ap1", ToolCallID: "tc1", Reason: "confirm"})
+	approvedTrue := true
+	acc.Push(aigateway.UIMessageChunk{Type: "tool-approval-response", ApprovalID: "ap1", ToolCallID: "tc1", Approved: &approvedTrue, Reason: "lgtm"})
+	acc.Push(aigateway.UIMessageChunk{Type: "text-start", ID: "t1"})
+	acc.Push(aigateway.UIMessageChunk{Type: "text-delta", ID: "t1", Delta: "After tool."})
+	acc.Push(aigateway.UIMessageChunk{Type: "text-end", ID: "t1"})
+
+	parts := acc.ToUIParts()
+	if len(parts) != 3 {
+		t.Fatalf("parts len = %d, want 3: %+v", len(parts), parts)
+	}
+	if parts[0]["type"] != "text" || parts[0]["text"] != "Before tool." ||
+		parts[1]["type"] != "tool-run" ||
+		parts[2]["type"] != "text" || parts[2]["text"] != "After tool." {
+		t.Fatalf("parts order broken: %+v", parts)
+	}
+	if parts[1]["state"] != "approval-responded" {
+		t.Fatalf("tool approval state = %v, want approval-responded", parts[1]["state"])
+	}
+	apprObj, _ := parts[1]["approval"].(map[string]any)
+	if apprObj["approved"] != true || apprObj["reason"] != "lgtm" {
+		t.Fatalf("tool approval decision lost: %+v", apprObj)
+	}
+	inpObj, _ := parts[1]["input"].(map[string]any)
+	if inpObj["v"] != 2 {
+		t.Fatalf("duplicate tool-input-available did not update in place: %+v", inpObj)
 	}
 }

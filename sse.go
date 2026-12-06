@@ -65,7 +65,32 @@ type UIMessageChunk struct {
 
 // ToSSEFrame encodes the chunk as a single SSE wire frame ("data: {...}\n\n").
 func (c UIMessageChunk) ToSSEFrame() string {
-	b, err := json.Marshal(c)
+	var payload any = c
+	switch c.Type {
+	case "text-delta", "reasoning-delta":
+		if c.Delta == "" {
+			payload = struct {
+				Type  string `json:"type"`
+				ID    string `json:"id,omitempty"`
+				Delta string `json:"delta"`
+			}{
+				Type:  c.Type,
+				ID:    c.ID,
+				Delta: "",
+			}
+		}
+	case "error":
+		if c.ErrorText == "" {
+			payload = struct {
+				Type      string `json:"type"`
+				ErrorText string `json:"errorText"`
+			}{
+				Type:      c.Type,
+				ErrorText: "",
+			}
+		}
+	}
+	b, err := json.Marshal(payload)
 	if err != nil {
 		return "data: {\"type\":\"error\",\"errorText\":\"Failed to serialize UI message chunk.\"}\n\n"
 	}
@@ -175,12 +200,18 @@ func WriteUIMessageSSE(w http.ResponseWriter, chunks <-chan UIMessageChunk) erro
 	return nil
 }
 
+type uiPartRef struct {
+	kind string // "reasoning", "text", or "tool"
+	id   string
+}
+
 // UIMessageAccumulator folds streamed UIMessageChunks into persistent UIMessage parts
 // and destructive-tool approval metadata.
 type UIMessageAccumulator struct {
 	MessageID    string
 	FinishReason string
 
+	partOrder      []uiPartRef
 	reasoningOrder []string
 	reasoningBufs  map[string]*strings.Builder
 	textOrder      []string
@@ -191,14 +222,17 @@ type UIMessageAccumulator struct {
 }
 
 type accumulatedToolPart struct {
-	toolCallID string
-	toolName   string
-	input      any
-	output     any
-	hasOutput  bool
-	errorText  string
-	denied     bool
-	approvalID string
+	toolCallID        string
+	toolName          string
+	input             any
+	output            any
+	hasOutput         bool
+	errorText         string
+	denied            bool
+	approvalID        string
+	approvalResponded bool
+	approvalApproved  bool
+	approvalReason    string
 }
 
 // NewUIMessageAccumulator creates an empty UIMessageAccumulator.
@@ -229,12 +263,14 @@ func (a *UIMessageAccumulator) Push(chunk UIMessageChunk) {
 		}
 	case "reasoning-start":
 		if _, ok := a.reasoningBufs[chunk.ID]; !ok {
+			a.partOrder = append(a.partOrder, uiPartRef{kind: "reasoning", id: chunk.ID})
 			a.reasoningOrder = append(a.reasoningOrder, chunk.ID)
 			a.reasoningBufs[chunk.ID] = &strings.Builder{}
 		}
 	case "reasoning-delta":
 		buf, ok := a.reasoningBufs[chunk.ID]
 		if !ok {
+			a.partOrder = append(a.partOrder, uiPartRef{kind: "reasoning", id: chunk.ID})
 			a.reasoningOrder = append(a.reasoningOrder, chunk.ID)
 			buf = &strings.Builder{}
 			a.reasoningBufs[chunk.ID] = buf
@@ -242,25 +278,31 @@ func (a *UIMessageAccumulator) Push(chunk UIMessageChunk) {
 		buf.WriteString(chunk.Delta)
 	case "text-start":
 		if _, ok := a.textBufs[chunk.ID]; !ok {
+			a.partOrder = append(a.partOrder, uiPartRef{kind: "text", id: chunk.ID})
 			a.textOrder = append(a.textOrder, chunk.ID)
 			a.textBufs[chunk.ID] = &strings.Builder{}
 		}
 	case "text-delta":
 		buf, ok := a.textBufs[chunk.ID]
 		if !ok {
+			a.partOrder = append(a.partOrder, uiPartRef{kind: "text", id: chunk.ID})
 			a.textOrder = append(a.textOrder, chunk.ID)
 			buf = &strings.Builder{}
 			a.textBufs[chunk.ID] = buf
 		}
 		buf.WriteString(chunk.Delta)
 	case "tool-input-available":
-		if _, ok := a.tools[chunk.ToolCallID]; !ok {
+		if existing, ok := a.tools[chunk.ToolCallID]; ok {
+			existing.toolName = chunk.ToolName
+			existing.input = chunk.Input
+		} else {
+			a.partOrder = append(a.partOrder, uiPartRef{kind: "tool", id: chunk.ToolCallID})
 			a.toolOrder = append(a.toolOrder, chunk.ToolCallID)
-		}
-		a.tools[chunk.ToolCallID] = &accumulatedToolPart{
-			toolCallID: chunk.ToolCallID,
-			toolName:   chunk.ToolName,
-			input:      chunk.Input,
+			a.tools[chunk.ToolCallID] = &accumulatedToolPart{
+				toolCallID: chunk.ToolCallID,
+				toolName:   chunk.ToolName,
+				input:      chunk.Input,
+			}
 		}
 	case "tool-approval-request":
 		var toolName string
@@ -276,15 +318,23 @@ func (a *UIMessageAccumulator) Push(chunk UIMessageChunk) {
 			Reason:     chunk.Reason,
 		})
 	case "tool-approval-response":
+		approved := chunk.Approved != nil && *chunk.Approved
 		for i := range a.approvals {
 			if a.approvals[i].ApprovalID == chunk.ApprovalID {
-				if chunk.Approved != nil && *chunk.Approved {
+				if approved {
 					a.approvals[i].Status = ToolApprovalApproved
 				} else {
 					a.approvals[i].Status = ToolApprovalDenied
 				}
 				if chunk.Reason != "" {
 					a.approvals[i].Reason = chunk.Reason
+				}
+				if tool, ok := a.tools[a.approvals[i].ToolCallID]; ok {
+					tool.approvalResponded = true
+					tool.approvalApproved = approved
+					if chunk.Reason != "" {
+						tool.approvalReason = chunk.Reason
+					}
 				}
 				break
 			}
@@ -309,58 +359,68 @@ func (a *UIMessageAccumulator) Push(chunk UIMessageChunk) {
 	}
 }
 
-// ToUIParts returns Vercel AI SDK compatible UIMessage parts ready for persistence.
+// ToUIParts returns Vercel AI SDK compatible UIMessage parts in original stream order ready for persistence.
 func (a *UIMessageAccumulator) ToUIParts() []map[string]any {
-	parts := make([]map[string]any, 0)
-	for _, id := range a.reasoningOrder {
-		if buf, ok := a.reasoningBufs[id]; ok && buf.Len() > 0 {
-			parts = append(parts, map[string]any{
-				"type":  "reasoning",
-				"text":  buf.String(),
-				"state": "done",
-			})
-		}
-	}
-	for _, id := range a.toolOrder {
-		tool, ok := a.tools[id]
-		if !ok {
-			continue
-		}
-		state := "input-available"
-		switch {
-		case tool.denied:
-			state = "output-denied"
-		case tool.errorText != "":
-			state = "output-error"
-		case tool.hasOutput:
-			state = "output-available"
-		case tool.approvalID != "":
-			state = "approval-requested"
-		}
-		part := map[string]any{
-			"type":       "tool-" + tool.toolName,
-			"toolCallId": tool.toolCallID,
-			"toolName":   tool.toolName,
-			"state":      state,
-			"input":      tool.input,
-		}
-		if tool.hasOutput {
-			part["output"] = tool.output
-		}
-		if tool.errorText != "" {
-			part["errorText"] = tool.errorText
-		}
-		if tool.approvalID != "" {
-			part["approval"] = map[string]any{"id": tool.approvalID}
-		}
-		parts = append(parts, part)
-	}
-	for _, id := range a.textOrder {
-		if buf, ok := a.textBufs[id]; ok && buf.Len() > 0 {
-			parts = append(parts, map[string]any{
-				"type": "text",
-				"text": buf.String(),
-			})
+	parts := make([]map[string]any, 0, len(a.partOrder))
+	for _, ref := range a.partOrder {
+		switch ref.kind {
+		case "reasoning":
+			if buf, ok := a.reasoningBufs[ref.id]; ok && buf.Len() > 0 {
+				parts = append(parts, map[string]any{
+					"type":  "reasoning",
+					"text":  buf.String(),
+					"state": "done",
+				})
+			}
+		case "text":
+			if buf, ok := a.textBufs[ref.id]; ok && buf.Len() > 0 {
+				parts = append(parts, map[string]any{
+					"type": "text",
+					"text": buf.String(),
+				})
+			}
+		case "tool":
+			tool, ok := a.tools[ref.id]
+			if !ok {
+				continue
+			}
+			state := "input-available"
+			switch {
+			case tool.denied:
+				state = "output-denied"
+			case tool.errorText != "":
+				state = "output-error"
+			case tool.hasOutput:
+				state = "output-available"
+			case tool.approvalResponded:
+				state = "approval-responded"
+			case tool.approvalID != "":
+				state = "approval-requested"
+			}
+			part := map[string]any{
+				"type":       "tool-" + tool.toolName,
+				"toolCallId": tool.toolCallID,
+				"toolName":   tool.toolName,
+				"state":      state,
+				"input":      tool.input,
+			}
+			if tool.hasOutput {
+				part["output"] = tool.output
+			}
+			if tool.errorText != "" {
+				part["errorText"] = tool.errorText
+			}
+			if tool.approvalID != "" {
+				approvalObj := map[string]any{"id": tool.approvalID}
+				if tool.approvalResponded {
+					approvalObj["approved"] = tool.approvalApproved
+					if tool.approvalReason != "" {
+						approvalObj["reason"] = tool.approvalReason
+					}
+				}
+				part["approval"] = approvalObj
+			}
+			parts = append(parts, part)
 		}
 	}
 	return parts

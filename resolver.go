@@ -2,7 +2,9 @@ package aigateway
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"log/slog"
 	"strings"
 )
 
@@ -52,6 +54,9 @@ func NewStaticKeyResolver(keys map[ProviderID]string) *StaticKeyResolver {
 
 // WithKey returns a copy of r with provider set to key.
 func (r *StaticKeyResolver) WithKey(provider ProviderID, key string) *StaticKeyResolver {
+	if r == nil {
+		return NewStaticKeyResolver(map[ProviderID]string{provider: key})
+	}
 	copied := make(map[ProviderID]string, len(r.keys)+1)
 	for k, v := range r.keys {
 		copied[k] = v
@@ -75,6 +80,11 @@ func (r *StaticKeyResolver) String() string {
 		return "StaticKeyResolver{configured:0}"
 	}
 	return fmt.Sprintf("StaticKeyResolver{configured:%d}", len(r.keys))
+}
+
+// LogValue redacts stored API keys for structured slog loggers.
+func (r *StaticKeyResolver) LogValue() slog.Value {
+	return slog.StringValue(r.String())
 }
 
 // ChainedKeyResolver checks Primary (typically a BYOK usersecrets.Vault) first and falls back
@@ -132,6 +142,30 @@ func (p ResolvedProvider) String() string {
 
 func (p ResolvedProvider) GoString() string { return p.String() }
 
+// LogValue redacts APIKey for structured slog loggers (including slog.JSONHandler).
+func (p ResolvedProvider) LogValue() slog.Value {
+	return slog.StringValue(p.String())
+}
+
+// MarshalJSON redacts APIKey so structured JSON logs never leak credentials.
+func (p ResolvedProvider) MarshalJSON() ([]byte, error) {
+	redactedKey := ""
+	if strings.TrimSpace(p.APIKey) != "" {
+		redactedKey = "[REDACTED]"
+	}
+	return json.Marshal(struct {
+		Provider     ProviderID        `json:"Provider"`
+		ModelID      string            `json:"ModelID"`
+		Intelligence IntelligenceLevel `json:"Intelligence"`
+		APIKey       string            `json:"APIKey"`
+	}{
+		Provider:     p.Provider,
+		ModelID:      p.ModelID,
+		Intelligence: p.Intelligence,
+		APIKey:       redactedKey,
+	})
+}
+
 // ResolveProvider resolves an active provider, model, clamped intelligence, and API key.
 //   - If selection.Provider is set, requires a key for that provider (otherwise returns ErrMissingAPIKey).
 //   - If selection.Provider is empty, checks cfg.DefaultProvider first, then walks AllProviders in
@@ -173,7 +207,11 @@ func ResolveProvider(
 	}
 
 	searchOrder := make([]ProviderID, 0, len(AllProviders))
-	if def, err := ParseProvider(cfg.DefaultProvider); err == nil {
+	if strings.TrimSpace(cfg.DefaultProvider) != "" {
+		def, err := ParseProvider(cfg.DefaultProvider)
+		if err != nil {
+			return ResolvedProvider{}, err
+		}
 		searchOrder = append(searchOrder, def)
 	}
 	for _, p := range AllProviders {
@@ -197,7 +235,7 @@ func ResolveProvider(
 		key = strings.TrimSpace(key)
 		if key != "" {
 			modelID := strings.TrimSpace(selection.ModelID)
-			if modelID == "" {
+			if modelID == "" || modelBelongsToOtherProvider(provider, modelID) {
 				modelID = cfg.DefaultModelFor(provider)
 			}
 			intel := ResolveIntelligence(provider, modelID, selection.Intelligence)
@@ -232,4 +270,19 @@ func ListConfiguredProviders(ctx context.Context, resolver KeyResolver, userID s
 		}
 	}
 	return out, nil
+}
+
+func modelBelongsToOtherProvider(provider ProviderID, modelID string) bool {
+	if _, ok := FindModel(provider, modelID); ok {
+		return false
+	}
+	for _, other := range AllProviders {
+		if other == provider {
+			continue
+		}
+		if _, ok := FindModel(other, modelID); ok {
+			return true
+		}
+	}
+	return false
 }
