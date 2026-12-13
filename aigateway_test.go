@@ -212,6 +212,7 @@ func TestMultiProviderRealHTTPStreamingAndLaravelRoute(t *testing.T) {
 		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"id\\\":\\\"u1\\\"}\"}}",
 		"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":2}",
 		"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":22}}",
+		"event: message_stop\ndata: {\"type\":\"message_stop\"}",
 	}, "\n\n") + "\n\n"
 
 	geminiBody := map[string]any{
@@ -261,19 +262,19 @@ func TestMultiProviderRealHTTPStreamingAndLaravelRoute(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	env := config.NewEnv(map[string]string{
-		"APP_ENV":           "testing",
-		"APP_KEY":           "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-		"OPENAI_API_KEY":    "sk-openai-test",
-		"ANTHROPIC_API_KEY": "sk-ant-test",
-		"GEMINI_API_KEY":    "gemini-test",
-		"MISTRAL_API_KEY":   "mistral-test",
-		"GROQ_API_KEY":      "groq-test",
-		"AI_GATEWAY_API_KEY": "vercel-test",
-		"OPENAI_BASE_URL":    srv.URL,
-		"ANTHROPIC_BASE_URL": srv.URL,
-		"GEMINI_BASE_URL":    srv.URL,
-		"MISTRAL_BASE_URL":   srv.URL,
-		"GROQ_BASE_URL":      srv.URL,
+		"APP_ENV":             "testing",
+		"APP_KEY":             "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+		"OPENAI_API_KEY":      "sk-openai-test",
+		"ANTHROPIC_API_KEY":   "sk-ant-test",
+		"GEMINI_API_KEY":      "gemini-test",
+		"MISTRAL_API_KEY":     "mistral-test",
+		"GROQ_API_KEY":        "groq-test",
+		"AI_GATEWAY_API_KEY":  "vercel-test",
+		"OPENAI_BASE_URL":     srv.URL,
+		"ANTHROPIC_BASE_URL":  srv.URL,
+		"GEMINI_BASE_URL":     srv.URL,
+		"MISTRAL_BASE_URL":    srv.URL,
+		"GROQ_BASE_URL":       srv.URL,
 		"AI_GATEWAY_BASE_URL": srv.URL,
 	})
 
@@ -345,6 +346,9 @@ func TestMultiProviderRealHTTPStreamingAndLaravelRoute(t *testing.T) {
 	}
 	if !sawApproval {
 		t.Fatalf("expected tool-approval-request chunk for destructive tool")
+	}
+	if acc.FinishReason != "tool-calls" {
+		t.Fatalf("Anthropic accumulator FinishReason = %q, want tool-calls", acc.FinishReason)
 	}
 	parts := acc.ToUIParts()
 	if len(parts) != 3 {
@@ -612,8 +616,8 @@ func TestProviderPayloadFixesAndCatalogThinkingGuard(t *testing.T) {
 		t.Fatalf("Gemini wrapped array response missing result key: %+v", respObj)
 	}
 	genCfg := gemPayload["generationConfig"].(map[string]any)
-	if maxOut, _ := genCfg["maxOutputTokens"].(uint32); maxOut <= 2000 {
-		t.Fatalf("Gemini maxOutputTokens = %v, want > 2000 thinkingBudget", genCfg["maxOutputTokens"])
+	if maxOut, _ := genCfg["maxOutputTokens"].(uint32); maxOut != 256 {
+		t.Fatalf("Gemini maxOutputTokens = %v, want explicit 256 (must never silently increase)", genCfg["maxOutputTokens"])
 	}
 }
 
@@ -627,8 +631,10 @@ func (w *failingResponseWriter) Header() http.Header {
 	}
 	return w.hdr
 }
-func (w *failingResponseWriter) WriteHeader(int)           {}
-func (w *failingResponseWriter) Write([]byte) (int, error) { return 0, errors.New("client disconnected") }
+func (w *failingResponseWriter) WriteHeader(int) {}
+func (w *failingResponseWriter) Write([]byte) (int, error) {
+	return 0, errors.New("client disconnected")
+}
 
 func TestStreamErrorHandlingBoundsDisconnectAndUIAccumulator(t *testing.T) {
 	t.Parallel()

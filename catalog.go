@@ -373,14 +373,14 @@ func ModelsForProvider(provider ProviderID) []Model {
 		return []Model{
 			modelDef(provider, "Flagship", "gpt-5.5", "GPT-5.5", true, std, med, high),
 			modelDef(provider, "Flagship", "gpt-5.4", "GPT-5.4", true, std, med, high),
-			modelDef(provider, "Fast", "gpt-5.4-mini", "GPT-5.4 Mini", false, std, low, med),
+			modelDef(provider, "Fast", "gpt-5.4-mini", "GPT-5.4 Mini", false, std),
 			modelDef(provider, "Fast", "gpt-5.4-nano", "GPT-5.4 Nano", false, std),
 			modelDef(provider, "Fast", "gpt-4.1-mini", "GPT-4.1 Mini", false, std),
 			modelDef(provider, "Reasoning", "o3", "o3", true, low, med, high),
 			modelDef(provider, "Reasoning", "o4-mini", "o4-mini", true, low, med, high),
 			modelDef(provider, "Reasoning", "o3-mini", "o3-mini", true, low, med, high),
-			modelDef(provider, "Legacy", "gpt-4.1", "GPT-4.1", false, std, med, high),
-			modelDef(provider, "Legacy", "gpt-4o", "GPT-4o", false, std, med, high),
+			modelDef(provider, "Legacy", "gpt-4.1", "GPT-4.1", false, std),
+			modelDef(provider, "Legacy", "gpt-4o", "GPT-4o", false, std),
 		}
 	case ProviderAnthropic:
 		return []Model{
@@ -391,11 +391,11 @@ func ModelsForProvider(provider ProviderID) []Model {
 		return []Model{
 			modelDef(provider, "Flagship", "gemini-2.5-pro-preview-05-06", "Gemini 2.5 Pro", true, std, med, high),
 			modelDef(provider, "Fast", "gemini-2.5-flash-preview-05-20", "Gemini 2.5 Flash", true, std, low, med, high),
-			modelDef(provider, "Legacy", "gemini-2.0-flash", "Gemini 2.0 Flash", false, std, low, med, high),
+			modelDef(provider, "Legacy", "gemini-2.0-flash", "Gemini 2.0 Flash", false, std),
 		}
 	case ProviderMistral:
 		return []Model{
-			modelDef(provider, "Flagship", "mistral-large-latest", "Mistral Large", false, std, med, high),
+			modelDef(provider, "Flagship", "mistral-large-latest", "Mistral Large", false, std),
 			modelDef(provider, "Fast", "mistral-small-latest", "Mistral Small", false, std),
 		}
 	case ProviderGroq:
@@ -406,8 +406,8 @@ func ModelsForProvider(provider ProviderID) []Model {
 	case ProviderVercel:
 		return []Model{
 			modelDef(provider, "Flagship", "openai/gpt-5.4", "GPT-5.4 (Gateway)", true, std, med, high),
-			modelDef(provider, "Flagship", "anthropic/claude-sonnet-4", "Claude Sonnet 4 (Gateway)", true, std, low, med, high),
-			modelDef(provider, "Fast", "google/gemini-2.5-flash", "Gemini 2.5 Flash (Gateway)", true, std, low, med, high),
+			modelDef(provider, "Flagship", "anthropic/claude-sonnet-4", "Claude Sonnet 4 (Gateway)", false, std),
+			modelDef(provider, "Fast", "google/gemini-2.5-flash", "Gemini 2.5 Flash (Gateway)", false, std),
 		}
 	default:
 		return nil

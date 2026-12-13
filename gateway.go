@@ -5,12 +5,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -120,7 +123,9 @@ type Config struct {
 	Timeout         time.Duration
 
 	// MockWhenUnconfigured enables deterministic offline mock streaming/completions whenever
-	// no API key is configured for the requested provider (default: true).
+	// no API key is configured for the requested provider. Enabled by default in DefaultConfig()
+	// and Laravel Register (AI_GATEWAY_MOCK_WHEN_UNCONFIGURED, default: true); a zero-value Config
+	// leaves it false so standalone callers explicitly opt in or start from DefaultConfig().
 	MockWhenUnconfigured bool
 
 	// ForceMock always serves deterministic offline mock responses without hitting upstream APIs.
@@ -131,6 +136,15 @@ type Config struct {
 
 	// HTTPClient optionally overrides the underlying HTTP client.
 	HTTPClient *http.Client
+}
+
+// DefaultConfig returns a Config initialized with the package defaults
+// (Timeout: DefaultTimeout, MockWhenUnconfigured: true), matching Laravel Register.
+func DefaultConfig() Config {
+	return Config{
+		Timeout:              DefaultTimeout,
+		MockWhenUnconfigured: true,
+	}
 }
 
 // String redacts all provider API keys so Config never leaks secrets into logs.
@@ -252,13 +266,28 @@ type ToolCall struct {
 	Arguments map[string]any `json:"arguments"`
 }
 
+// ContentBlock preserves an ordered provider-native assistant content block (such as Anthropic
+// signed thinking, redacted_thinking, text, or tool_use blocks) for faithful multi-turn
+// continuation across extended-thinking tool loops.
+type ContentBlock struct {
+	Type      string         `json:"type"`
+	Text      string         `json:"text,omitempty"`
+	Thinking  string         `json:"thinking,omitempty"`
+	Signature string         `json:"signature,omitempty"`
+	Data      string         `json:"data,omitempty"`
+	ID        string         `json:"id,omitempty"`
+	Name      string         `json:"name,omitempty"`
+	Input     map[string]any `json:"input,omitempty"`
+}
+
 // Message is a single turn in a ChatRequest.
 type Message struct {
-	Role       Role       `json:"role"`
-	Content    string     `json:"content"`
-	ToolCalls  []ToolCall `json:"toolCalls,omitempty"`
-	ToolCallID string     `json:"toolCallId,omitempty"`
-	ToolName   string     `json:"toolName,omitempty"`
+	Role          Role           `json:"role"`
+	Content       string         `json:"content"`
+	ToolCalls     []ToolCall     `json:"toolCalls,omitempty"`
+	ToolCallID    string         `json:"toolCallId,omitempty"`
+	ToolName      string         `json:"toolName,omitempty"`
+	ContentBlocks []ContentBlock `json:"contentBlocks,omitempty"`
 }
 
 func SystemMessage(content string) Message    { return Message{Role: RoleSystem, Content: content} }
@@ -295,14 +324,29 @@ type TokenUsage struct {
 
 // ChatResponse is a unified non-streaming chat completion result.
 type ChatResponse struct {
-	Provider     ProviderID  `json:"provider"`
-	Model        string      `json:"model"`
-	Text         string      `json:"text"`
-	Reasoning    string      `json:"reasoning,omitempty"`
-	ToolCalls    []ToolCall  `json:"toolCalls,omitempty"`
-	FinishReason string      `json:"finishReason,omitempty"`
-	Usage        *TokenUsage `json:"usage,omitempty"`
-	Mocked       bool        `json:"mocked,omitempty"`
+	Provider      ProviderID     `json:"provider"`
+	Model         string         `json:"model"`
+	Text          string         `json:"text"`
+	Reasoning     string         `json:"reasoning,omitempty"`
+	ToolCalls     []ToolCall     `json:"toolCalls,omitempty"`
+	ContentBlocks []ContentBlock `json:"contentBlocks,omitempty"`
+	FinishReason  string         `json:"finishReason,omitempty"`
+	Usage         *TokenUsage    `json:"usage,omitempty"`
+	Mocked        bool           `json:"mocked,omitempty"`
+}
+
+// AssistantMessage converts r into a RoleAssistant Message suitable for multi-turn continuation,
+// preserving text, tool calls, and any provider-native ContentBlocks (e.g. signed thinking blocks).
+func (r *ChatResponse) AssistantMessage() Message {
+	if r == nil {
+		return Message{Role: RoleAssistant}
+	}
+	return Message{
+		Role:          RoleAssistant,
+		Content:       r.Text,
+		ToolCalls:     r.ToolCalls,
+		ContentBlocks: r.ContentBlocks,
+	}
 }
 
 // StreamEventType identifies the kind of incremental event yielded by StreamChat.
@@ -319,13 +363,14 @@ const (
 
 // StreamEvent is one incremental event emitted by Gateway.StreamChat.
 type StreamEvent struct {
-	Type         StreamEventType
-	Delta        string
-	ToolCall     *ToolCall
-	Usage        *TokenUsage
-	FinishReason string
-	Err          error
-	Mocked       bool
+	Type          StreamEventType
+	Delta         string
+	ToolCall      *ToolCall
+	Usage         *TokenUsage
+	FinishReason  string
+	ContentBlocks []ContentBlock
+	Err           error
+	Mocked        bool
 }
 
 // Gateway is the multi-provider AI gateway service and Laravel Package.
@@ -394,28 +439,27 @@ func (g *Gateway) Register(app *laravel.Registrar) error {
 		timeoutSecs = int(DefaultTimeout / time.Second)
 	}
 
-	cfg := Config{
-		OpenAIAPIKey:             env.String("OPENAI_API_KEY", ""),
-		AnthropicAPIKey:          env.String("ANTHROPIC_API_KEY", ""),
-		GeminiAPIKey:             env.String("GEMINI_API_KEY", ""),
-		GoogleGenerativeAIAPIKey: env.String("GOOGLE_GENERATIVE_AI_API_KEY", ""),
-		MistralAPIKey:            env.String("MISTRAL_API_KEY", ""),
-		GroqAPIKey:               env.String("GROQ_API_KEY", ""),
-		VercelAPIKey:             vercelKey,
+	cfg := DefaultConfig()
+	cfg.OpenAIAPIKey = env.String("OPENAI_API_KEY", "")
+	cfg.AnthropicAPIKey = env.String("ANTHROPIC_API_KEY", "")
+	cfg.GeminiAPIKey = env.String("GEMINI_API_KEY", "")
+	cfg.GoogleGenerativeAIAPIKey = env.String("GOOGLE_GENERATIVE_AI_API_KEY", "")
+	cfg.MistralAPIKey = env.String("MISTRAL_API_KEY", "")
+	cfg.GroqAPIKey = env.String("GROQ_API_KEY", "")
+	cfg.VercelAPIKey = vercelKey
 
-		OpenAIBaseURL:    env.String("OPENAI_BASE_URL", ""),
-		AnthropicBaseURL: env.String("ANTHROPIC_BASE_URL", ""),
-		GeminiBaseURL:    env.String("GEMINI_BASE_URL", ""),
-		MistralBaseURL:   env.String("MISTRAL_BASE_URL", ""),
-		GroqBaseURL:      env.String("GROQ_BASE_URL", ""),
-		VercelBaseURL:    env.String("AI_GATEWAY_BASE_URL", ""),
+	cfg.OpenAIBaseURL = env.String("OPENAI_BASE_URL", "")
+	cfg.AnthropicBaseURL = env.String("ANTHROPIC_BASE_URL", "")
+	cfg.GeminiBaseURL = env.String("GEMINI_BASE_URL", "")
+	cfg.MistralBaseURL = env.String("MISTRAL_BASE_URL", "")
+	cfg.GroqBaseURL = env.String("GROQ_BASE_URL", "")
+	cfg.VercelBaseURL = env.String("AI_GATEWAY_BASE_URL", "")
 
-		DefaultProvider:      env.String("AI_DEFAULT_PROVIDER", ""),
-		DefaultModel:         env.String("AI_DEFAULT_MODEL", ""),
-		Timeout:              time.Duration(timeoutSecs) * time.Second,
-		MockWhenUnconfigured: env.Bool("AI_GATEWAY_MOCK_WHEN_UNCONFIGURED", true),
-		ForceMock:            env.Bool("AI_GATEWAY_MOCK", false),
-	}
+	cfg.DefaultProvider = env.String("AI_DEFAULT_PROVIDER", "")
+	cfg.DefaultModel = env.String("AI_DEFAULT_MODEL", "")
+	cfg.Timeout = time.Duration(timeoutSecs) * time.Second
+	cfg.MockWhenUnconfigured = env.Bool("AI_GATEWAY_MOCK_WHEN_UNCONFIGURED", cfg.MockWhenUnconfigured)
+	cfg.ForceMock = env.Bool("AI_GATEWAY_MOCK", false)
 
 	for _, change := range g.configure {
 		if change != nil {
@@ -461,7 +505,48 @@ func (g *Gateway) snapshot() (Config, KeyResolver, *http.Client) {
 	return cfg, resolver, client
 }
 
-func (g *Gateway) prepareRequest(ctx context.Context, req ChatRequest) (prepared ChatRequest, apiKey string, useMock bool, err error) {
+func validateMaxTokens(req ChatRequest) error {
+	if req.MaxTokens == nil {
+		return nil
+	}
+	if *req.MaxTokens == 0 {
+		return &Error{
+			Kind:     ErrKindInvalidRequest,
+			Provider: req.Provider,
+			Message:  "maxTokens must be greater than 0",
+		}
+	}
+	thinking := ProviderOptionsForIntelligence(req.Provider, req.Model, req.Intelligence)
+	if thinking != nil && thinking.BudgetTokens > 0 && *req.MaxTokens <= thinking.BudgetTokens {
+		return &Error{
+			Kind:     ErrKindInvalidRequest,
+			Provider: req.Provider,
+			Message:  fmt.Sprintf("maxTokens (%d) must exceed %s thinking budget (%d) for %s intelligence", *req.MaxTokens, req.Provider, thinking.BudgetTokens, req.Intelligence),
+		}
+	}
+	return nil
+}
+
+func selectFallbackProviderAndModel(req ChatRequest, cfg Config, explicitProvider, defaultProvider ProviderID) ChatRequest {
+	provider := explicitProvider
+	if provider == "" {
+		if defaultProvider != "" {
+			provider = defaultProvider
+		} else {
+			provider = ProviderOpenAI
+		}
+	}
+	req.Provider = provider
+	modelID := strings.TrimSpace(req.Model)
+	if modelID == "" || (explicitProvider == "" && modelBelongsToOtherProvider(provider, modelID)) {
+		modelID = cfg.DefaultModelFor(provider)
+	}
+	req.Model = modelID
+	req.Intelligence = ResolveIntelligence(provider, req.Model, req.Intelligence)
+	return req
+}
+
+func prepareRequestWithSnapshot(ctx context.Context, cfg Config, resolver KeyResolver, req ChatRequest) (prepared ChatRequest, apiKey string, useMock bool, err error) {
 	if len(req.Messages) == 0 {
 		return req, "", false, &Error{
 			Kind:    ErrKindInvalidRequest,
@@ -469,79 +554,70 @@ func (g *Gateway) prepareRequest(ctx context.Context, req ChatRequest) (prepared
 		}
 	}
 
-	cfg, resolver, _ := g.snapshot()
-
-	// Normalize / resolve provider.
-	provider := req.Provider
-	if provider == "" {
-		if strings.TrimSpace(cfg.DefaultProvider) != "" {
-			p, pErr := ParseProvider(cfg.DefaultProvider)
-			if pErr != nil {
-				return req, "", false, pErr
-			}
-			provider = p
-		}
-		if provider == "" {
-			// Pick first configured provider if any, else default to OpenAI for mock mode.
-			configured, lErr := ListConfiguredProviders(ctx, resolver, req.UserID)
-			if lErr != nil {
-				return req, "", false, lErr
-			}
-			if len(configured) > 0 {
-				provider = configured[0]
-			} else {
-				provider = ProviderOpenAI
-			}
-		}
-	} else {
-		p, pErr := ParseProvider(string(provider))
+	var explicitProvider ProviderID
+	if strings.TrimSpace(string(req.Provider)) != "" {
+		p, pErr := ParseProvider(string(req.Provider))
 		if pErr != nil {
 			return req, "", false, pErr
 		}
-		provider = p
+		explicitProvider = p
 	}
-	req.Provider = provider
 
-	if strings.TrimSpace(req.Model) == "" {
-		req.Model = cfg.DefaultModelFor(provider)
+	var defaultProvider ProviderID
+	if explicitProvider == "" && strings.TrimSpace(cfg.DefaultProvider) != "" {
+		p, pErr := ParseProvider(cfg.DefaultProvider)
+		if pErr != nil {
+			return req, "", false, pErr
+		}
+		defaultProvider = p
 	}
-	req.Intelligence = ResolveIntelligence(provider, req.Model, req.Intelligence)
 
 	if cfg.ForceMock {
+		req = selectFallbackProviderAndModel(req, cfg, explicitProvider, defaultProvider)
+		if err := validateMaxTokens(req); err != nil {
+			return req, "", false, err
+		}
 		return req, "", true, nil
 	}
 
-	apiKey = strings.TrimSpace(req.APIKey)
-	if apiKey == "" {
-		resolvedKey, rErr := resolver.ResolveKey(ctx, req.UserID, provider)
-		if rErr != nil {
-			return req, "", false, &Error{
-				Kind:    ErrKindKeyResolver,
-				Message: "failed to resolve AI provider key: " + rErr.Error(),
-				Err:     rErr,
-			}
+	if directKey := strings.TrimSpace(req.APIKey); directKey != "" {
+		req = selectFallbackProviderAndModel(req, cfg, explicitProvider, defaultProvider)
+		if err := validateMaxTokens(req); err != nil {
+			return req, "", false, err
 		}
-		apiKey = strings.TrimSpace(resolvedKey)
+		return req, directKey, false, nil
 	}
 
-	if apiKey == "" {
-		if cfg.MockWhenUnconfigured {
+	resolved, rErr := ResolveProvider(ctx, resolver, cfg, req.UserID, ProviderSelection{
+		Provider:     explicitProvider,
+		ModelID:      req.Model,
+		Intelligence: req.Intelligence,
+	})
+	if rErr != nil {
+		if (errors.Is(rErr, ErrMissingAPIKey) || errors.Is(rErr, ErrNoProviderConfigured)) && cfg.MockWhenUnconfigured {
+			req = selectFallbackProviderAndModel(req, cfg, explicitProvider, defaultProvider)
+			if err := validateMaxTokens(req); err != nil {
+				return req, "", false, err
+			}
 			return req, "", true, nil
 		}
-		return req, "", false, &Error{
-			Kind:     ErrKindMissingAPIKey,
-			Provider: provider,
-			Message:  fmt.Sprintf("AI provider %q is missing an API key", provider),
-		}
+		return req, "", false, rErr
 	}
 
-	return req, apiKey, false, nil
+	req.Provider = resolved.Provider
+	req.Model = resolved.ModelID
+	req.Intelligence = resolved.Intelligence
+	if err := validateMaxTokens(req); err != nil {
+		return req, "", false, err
+	}
+	return req, resolved.APIKey, false, nil
 }
 
 // Chat executes a non-streaming chat completion against the resolved provider, or returns
 // a deterministic offline mock response when no API key is configured and MockWhenUnconfigured is true.
 func (g *Gateway) Chat(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
-	req, apiKey, useMock, err := g.prepareRequest(ctx, req)
+	cfg, resolver, client := g.snapshot()
+	req, apiKey, useMock, err := prepareRequestWithSnapshot(ctx, cfg, resolver, req)
 	if err != nil {
 		return nil, err
 	}
@@ -549,13 +625,15 @@ func (g *Gateway) Chat(ctx context.Context, req ChatRequest) (*ChatResponse, err
 		return mockChatResponse(req), nil
 	}
 
-	cfg, _, client := g.snapshot()
 	url := endpointURL(cfg, req.Provider, req.Model, false)
-	payload := BuildProviderPayload(req, false)
+	payload, err := buildProviderPayloadChecked(req, false)
+	if err != nil {
+		return nil, err
+	}
 
 	httpReq, err := buildHTTPRequest(ctx, req.Provider, url, apiKey, payload)
 	if err != nil {
-		return nil, &Error{Kind: ErrKindHTTP, Provider: req.Provider, Message: err.Error(), Err: err}
+		return nil, err
 	}
 
 	resp, err := client.Do(httpReq)
@@ -587,8 +665,8 @@ func (g *Gateway) Chat(ctx context.Context, req ChatRequest) (*ChatResponse, err
 		}
 	}
 
-	var parsed map[string]any
-	if err := json.Unmarshal(bodyBytes, &parsed); err != nil {
+	parsed, err := decodeJSONObject(bodyBytes)
+	if err != nil {
 		return nil, &Error{
 			Kind:           ErrKindProviderAPI,
 			Provider:       req.Provider,
@@ -606,7 +684,8 @@ func (g *Gateway) Chat(ctx context.Context, req ChatRequest) (*ChatResponse, err
 // When no API key is configured and MockWhenUnconfigured is enabled, StreamChat streams
 // deterministic offline token chunks and usage metrics with zero network calls.
 func (g *Gateway) StreamChat(ctx context.Context, req ChatRequest) (<-chan StreamEvent, error) {
-	req, apiKey, useMock, err := g.prepareRequest(ctx, req)
+	cfg, resolver, client := g.snapshot()
+	req, apiKey, useMock, err := prepareRequestWithSnapshot(ctx, cfg, resolver, req)
 	if err != nil {
 		return nil, err
 	}
@@ -614,13 +693,15 @@ func (g *Gateway) StreamChat(ctx context.Context, req ChatRequest) (<-chan Strea
 		return streamMockEvents(ctx, req), nil
 	}
 
-	cfg, _, client := g.snapshot()
 	url := endpointURL(cfg, req.Provider, req.Model, true)
-	payload := BuildProviderPayload(req, true)
+	payload, err := buildProviderPayloadChecked(req, true)
+	if err != nil {
+		return nil, err
+	}
 
 	httpReq, err := buildHTTPRequest(ctx, req.Provider, url, apiKey, payload)
 	if err != nil {
-		return nil, &Error{Kind: ErrKindHTTP, Provider: req.Provider, Message: err.Error(), Err: err}
+		return nil, err
 	}
 	httpReq.Header.Set("Accept", "text/event-stream")
 
@@ -646,6 +727,9 @@ func (g *Gateway) StreamChat(ctx context.Context, req ChatRequest) (<-chan Strea
 		defer resp.Body.Close()
 
 		emit := func(ev StreamEvent) bool {
+			if ctx.Err() != nil {
+				return false
+			}
 			select {
 			case out <- ev:
 				return true
@@ -656,8 +740,10 @@ func (g *Gateway) StreamChat(ctx context.Context, req ChatRequest) (<-chan Strea
 
 		openAITools := newToolAccumulator()
 		anthropicTools := newToolAccumulator()
+		anthropicBlocks := newAnthropicBlockAccumulator()
 		var anthropicInputTokens uint64
 		var lastFinishReason string
+		var geminiTerminal bool
 
 		scanner := bufio.NewScanner(resp.Body)
 		// Allow large JSON chunks (up to 2 MiB) in SSE frames.
@@ -682,25 +768,38 @@ func (g *Gateway) StreamChat(ctx context.Context, req ChatRequest) (<-chan Strea
 			if data == "" {
 				return flushContinue
 			}
-			if data == "[DONE]" {
+			if data == "[DONE]" && isOpenAICompatible(req.Provider) {
 				return flushDone
 			}
-			var value map[string]any
-			if err := json.Unmarshal([]byte(data), &value); err != nil {
-				return flushContinue
+			value, err := decodeJSONObject([]byte(data))
+			if err != nil {
+				emit(StreamEvent{
+					Type: EventError,
+					Err: &Error{
+						Kind:     ErrKindProviderAPI,
+						Provider: req.Provider,
+						Message:  fmt.Sprintf("AI provider %q returned malformed SSE JSON: %v", req.Provider, err),
+						Err:      err,
+					},
+				})
+				return flushAbort
 			}
 
 			var (
 				deltas []StreamEvent
-				err    error
+				isDone bool
 			)
 			switch req.Provider {
 			case ProviderOpenAI, ProviderMistral, ProviderGroq, ProviderVercel:
 				deltas, err = parseOpenAISSEChunk(req.Provider, value, openAITools, &lastFinishReason)
 			case ProviderAnthropic:
-				deltas, err = parseAnthropicSSEChunk(value, anthropicTools, &anthropicInputTokens, &lastFinishReason)
+				deltas, isDone, err = parseAnthropicSSEChunk(value, anthropicTools, anthropicBlocks, &anthropicInputTokens, &lastFinishReason)
 			case ProviderGemini:
-				deltas, err = parseGeminiSSEChunk(value, &lastFinishReason)
+				var isTerminal bool
+				deltas, isTerminal, err = parseGeminiSSEChunk(value, &lastFinishReason)
+				if isTerminal {
+					geminiTerminal = true
+				}
 			}
 			for _, ev := range deltas {
 				if !emit(ev) {
@@ -711,15 +810,16 @@ func (g *Gateway) StreamChat(ctx context.Context, req ChatRequest) (<-chan Strea
 				emit(StreamEvent{Type: EventError, Err: err})
 				return flushAbort
 			}
+			if isDone {
+				return flushDone
+			}
 			return flushContinue
 		}
 
 		var sawDone bool
 		for scanner.Scan() {
-			select {
-			case <-ctx.Done():
+			if ctx.Err() != nil {
 				return
-			default:
 			}
 			line := strings.TrimSuffix(scanner.Text(), "\r")
 			if line == "" {
@@ -759,15 +859,41 @@ func (g *Gateway) StreamChat(ctx context.Context, req ChatRequest) (<-chan Strea
 			}
 		}
 		if !sawDone {
-			if flushEvent() == flushAbort {
-				return
-			}
 			if err := scanner.Err(); err != nil {
 				if ctx.Err() == nil {
 					emit(StreamEvent{Type: EventError, Err: &Error{Kind: ErrKindHTTP, Provider: req.Provider, Message: err.Error(), Err: err}})
 				}
 				return
 			}
+			if ctx.Err() != nil {
+				return
+			}
+			switch flushEvent() {
+			case flushAbort:
+				return
+			case flushDone:
+				sawDone = true
+			}
+		}
+		if ctx.Err() != nil {
+			return
+		}
+
+		completed := sawDone
+		if req.Provider == ProviderGemini {
+			completed = geminiTerminal
+		}
+		if !completed {
+			emit(StreamEvent{
+				Type: EventError,
+				Err: &Error{
+					Kind:     ErrKindHTTP,
+					Provider: req.Provider,
+					Message:  fmt.Sprintf("AI provider %q stream ended unexpectedly before completion", req.Provider),
+					Err:      io.ErrUnexpectedEOF,
+				},
+			})
+			return
 		}
 
 		for _, idx := range sortedMapKeys(openAITools.calls) {
@@ -780,21 +906,24 @@ func (g *Gateway) StreamChat(ctx context.Context, req ChatRequest) (<-chan Strea
 				return
 			}
 		}
-		for _, idx := range sortedMapKeys(anthropicTools.calls) {
-			tc, err := anthropicTools.calls[idx].finish(ProviderAnthropic)
-			if err != nil {
-				emit(StreamEvent{Type: EventError, Err: err})
-				return
-			}
-			if !emit(StreamEvent{Type: EventToolCall, ToolCall: &tc}) {
-				return
-			}
-		}
 
-		emit(StreamEvent{Type: EventDone, FinishReason: lastFinishReason})
+		doneEv := StreamEvent{Type: EventDone, FinishReason: lastFinishReason}
+		if req.Provider == ProviderAnthropic {
+			doneEv.ContentBlocks = anthropicBlocks.blocks()
+		}
+		emit(doneEv)
 	}()
 
 	return out, nil
+}
+
+func isOpenAICompatible(provider ProviderID) bool {
+	switch provider {
+	case ProviderOpenAI, ProviderMistral, ProviderGroq, ProviderVercel:
+		return true
+	default:
+		return false
+	}
 }
 
 // StreamUIChunks translates StreamChat into Vercel AI SDK UIMessageChunk events
@@ -816,6 +945,9 @@ func (g *Gateway) StreamUIChunks(ctx context.Context, req ChatRequest, messageID
 	go func() {
 		defer close(out)
 		emit := func(c UIMessageChunk) bool {
+			if ctx.Err() != nil {
+				return false
+			}
 			select {
 			case out <- c:
 				return true
@@ -831,16 +963,17 @@ func (g *Gateway) StreamUIChunks(ctx context.Context, req ChatRequest, messageID
 			return
 		}
 
-		const (
-			reasoningPartID = "reasoning-0"
-			textPartID      = "text-0"
-		)
 		var (
-			reasoningOpen bool
-			textOpen      bool
-			sawError      bool
-			finishReason  string
-			usageMeta     *TokenUsage
+			reasoningPartID string
+			textPartID      string
+			reasoningIndex  int
+			textIndex       int
+			reasoningOpen   bool
+			textOpen        bool
+			sawDone         bool
+			sawError        bool
+			finishReason    string
+			usageMeta       *TokenUsage
 		)
 
 		for ev := range events {
@@ -854,8 +987,11 @@ func (g *Gateway) StreamUIChunks(ctx context.Context, req ChatRequest, messageID
 						return
 					}
 					textOpen = false
+					textPartID = ""
 				}
 				if !reasoningOpen {
+					reasoningPartID = fmt.Sprintf("reasoning-%d", reasoningIndex)
+					reasoningIndex++
 					if !emit(UIMessageChunk{Type: "reasoning-start", ID: reasoningPartID}) {
 						return
 					}
@@ -873,8 +1009,11 @@ func (g *Gateway) StreamUIChunks(ctx context.Context, req ChatRequest, messageID
 						return
 					}
 					reasoningOpen = false
+					reasoningPartID = ""
 				}
 				if !textOpen {
+					textPartID = fmt.Sprintf("text-%d", textIndex)
+					textIndex++
 					if !emit(UIMessageChunk{Type: "text-start", ID: textPartID}) {
 						return
 					}
@@ -892,12 +1031,14 @@ func (g *Gateway) StreamUIChunks(ctx context.Context, req ChatRequest, messageID
 						return
 					}
 					reasoningOpen = false
+					reasoningPartID = ""
 				}
 				if textOpen {
 					if !emit(UIMessageChunk{Type: "text-end", ID: textPartID}) {
 						return
 					}
 					textOpen = false
+					textPartID = ""
 				}
 				if !emit(UIMessageChunk{
 					Type:       "tool-input-available",
@@ -923,6 +1064,7 @@ func (g *Gateway) StreamUIChunks(ctx context.Context, req ChatRequest, messageID
 					usageMeta = &u
 				}
 			case EventDone:
+				sawDone = true
 				if ev.FinishReason != "" && !sawError {
 					finishReason = normalizeUIFinishReason(ev.FinishReason)
 				}
@@ -936,6 +1078,17 @@ func (g *Gateway) StreamUIChunks(ctx context.Context, req ChatRequest, messageID
 				if !emit(UIMessageChunk{Type: "error", ErrorText: msg}) {
 					return
 				}
+			}
+		}
+
+		if ctx.Err() != nil {
+			return
+		}
+		if !sawDone && !sawError {
+			sawError = true
+			finishReason = "error"
+			if !emit(UIMessageChunk{Type: "error", ErrorText: "stream ended unexpectedly without completion"}) {
+				return
 			}
 		}
 
@@ -983,7 +1136,7 @@ func normalizeUIFinishReason(raw string) string {
 		return "length"
 	case "tool-calls", "tool_calls", "tool_use", "function_call":
 		return "tool-calls"
-	case "content-filter", "content_filter", "safety", "recitation", "blocklist", "prohibited_content", "spii", "refusal":
+	case "content-filter", "content_filter", "safety", "recitation", "blocklist", "prohibited_content", "spii", "refusal", "image_safety":
 		return "content-filter"
 	case "error", "malformed_function_call":
 		return "error"
@@ -1133,6 +1286,9 @@ func streamMockEvents(ctx context.Context, req ChatRequest) <-chan StreamEvent {
 	go func() {
 		defer close(out)
 		emit := func(ev StreamEvent) bool {
+			if ctx.Err() != nil {
+				return false
+			}
 			select {
 			case out <- ev:
 				return true
@@ -1180,11 +1336,11 @@ func endpointURL(cfg Config, provider ProviderID, model string, stream bool) str
 func buildHTTPRequest(ctx context.Context, provider ProviderID, url, apiKey string, payload map[string]any) (*http.Request, error) {
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return nil, err
+		return nil, &Error{Kind: ErrKindInvalidRequest, Provider: provider, Message: "failed to encode AI request payload: " + err.Error(), Err: err}
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
-		return nil, err
+		return nil, &Error{Kind: ErrKindHTTP, Provider: provider, Message: err.Error(), Err: err}
 	}
 	req.Header.Set("Content-Type", "application/json")
 
@@ -1204,20 +1360,40 @@ func buildHTTPRequest(ctx context.Context, provider ProviderID, url, apiKey stri
 // BuildProviderPayload builds the upstream JSON request body for req.Provider with
 // normalized reasoning/thinking options attached.
 func BuildProviderPayload(req ChatRequest, stream bool) map[string]any {
+	payload, err := buildProviderPayloadChecked(req, stream)
+	if err == nil {
+		return payload
+	}
+	clamped := ResolveIntelligence(req.Provider, req.Model, req.Intelligence)
+	thinking := ProviderOptionsForIntelligence(req.Provider, req.Model, clamped)
+	switch req.Provider {
+	case ProviderAnthropic:
+		p, _ := buildAnthropicPayload(req, stream, thinking, false)
+		return p
+	case ProviderGemini:
+		p, _ := buildGeminiPayload(req, thinking, false)
+		return p
+	default:
+		p, _ := buildOpenAIPayload(req, stream, thinking, false)
+		return p
+	}
+}
+
+func buildProviderPayloadChecked(req ChatRequest, stream bool) (map[string]any, error) {
 	clamped := ResolveIntelligence(req.Provider, req.Model, req.Intelligence)
 	thinking := ProviderOptionsForIntelligence(req.Provider, req.Model, clamped)
 
 	switch req.Provider {
 	case ProviderAnthropic:
-		return buildAnthropicPayload(req, stream, thinking)
+		return buildAnthropicPayload(req, stream, thinking, true)
 	case ProviderGemini:
-		return buildGeminiPayload(req, thinking)
+		return buildGeminiPayload(req, thinking, true)
 	default:
-		return buildOpenAIPayload(req, stream, thinking)
+		return buildOpenAIPayload(req, stream, thinking, true)
 	}
 }
 
-func buildOpenAIPayload(req ChatRequest, stream bool, thinking *ThinkingOptions) map[string]any {
+func buildOpenAIPayload(req ChatRequest, stream bool, thinking *ThinkingOptions, strict bool) (map[string]any, error) {
 	messages := make([]map[string]any, 0, len(req.Messages)+1)
 	if sys := strings.TrimSpace(req.System); sys != "" {
 		messages = append(messages, map[string]any{"role": "system", "content": sys})
@@ -1233,9 +1409,23 @@ func buildOpenAIPayload(req ChatRequest, stream bool, thinking *ThinkingOptions)
 		if len(msg.ToolCalls) > 0 {
 			calls := make([]map[string]any, 0, len(msg.ToolCalls))
 			for _, tc := range msg.ToolCalls {
-				argsBytes, err := json.Marshal(tc.Arguments)
-				if err != nil || len(argsBytes) == 0 || string(argsBytes) == "null" {
+				var argsBytes []byte
+				if tc.Arguments == nil {
 					argsBytes = []byte("{}")
+				} else {
+					var err error
+					argsBytes, err = json.Marshal(tc.Arguments)
+					if err != nil {
+						if strict {
+							return nil, &Error{
+								Kind:     ErrKindInvalidRequest,
+								Provider: req.Provider,
+								Message:  fmt.Sprintf("failed to serialize arguments for tool %q: %v", tc.Name, err),
+								Err:      err,
+							}
+						}
+						argsBytes = []byte("{}")
+					}
 				}
 				calls = append(calls, map[string]any{
 					"id":   tc.ID,
@@ -1287,10 +1477,10 @@ func buildOpenAIPayload(req ChatRequest, stream bool, thinking *ThinkingOptions)
 	if isReasoning {
 		payload["reasoning_effort"] = string(thinking.ReasoningEffort)
 	}
-	return payload
+	return payload, nil
 }
 
-func buildAnthropicPayload(req ChatRequest, stream bool, thinking *ThinkingOptions) map[string]any {
+func buildAnthropicPayload(req ChatRequest, stream bool, thinking *ThinkingOptions, strict bool) (map[string]any, error) {
 	var systemParts []string
 	if sys := strings.TrimSpace(req.System); sys != "" {
 		systemParts = append(systemParts, sys)
@@ -1306,7 +1496,53 @@ func buildAnthropicPayload(req ChatRequest, stream bool, thinking *ThinkingOptio
 		case RoleUser:
 			messages = append(messages, map[string]any{"role": "user", "content": msg.Content})
 		case RoleAssistant:
-			if len(msg.ToolCalls) == 0 {
+			if len(msg.ContentBlocks) > 0 {
+				blocks := make([]map[string]any, 0, len(msg.ContentBlocks))
+				for _, b := range msg.ContentBlocks {
+					switch b.Type {
+					case "thinking":
+						blk := map[string]any{
+							"type":     "thinking",
+							"thinking": b.Thinking,
+						}
+						if b.Signature != "" {
+							blk["signature"] = b.Signature
+						}
+						blocks = append(blocks, blk)
+					case "redacted_thinking":
+						blocks = append(blocks, map[string]any{
+							"type": "redacted_thinking",
+							"data": b.Data,
+						})
+					case "text":
+						blocks = append(blocks, map[string]any{
+							"type": "text",
+							"text": b.Text,
+						})
+					case "tool_use":
+						input := b.Input
+						if input == nil {
+							input = map[string]any{}
+						} else if strict {
+							if _, err := json.Marshal(input); err != nil {
+								return nil, &Error{
+									Kind:     ErrKindInvalidRequest,
+									Provider: ProviderAnthropic,
+									Message:  fmt.Sprintf("failed to serialize arguments for tool %q: %v", b.Name, err),
+									Err:      err,
+								}
+							}
+						}
+						blocks = append(blocks, map[string]any{
+							"type":  "tool_use",
+							"id":    b.ID,
+							"name":  b.Name,
+							"input": input,
+						})
+					}
+				}
+				messages = append(messages, map[string]any{"role": "assistant", "content": blocks})
+			} else if len(msg.ToolCalls) == 0 {
 				messages = append(messages, map[string]any{"role": "assistant", "content": msg.Content})
 			} else {
 				blocks := make([]map[string]any, 0, len(msg.ToolCalls)+1)
@@ -1317,6 +1553,15 @@ func buildAnthropicPayload(req ChatRequest, stream bool, thinking *ThinkingOptio
 					input := tc.Arguments
 					if input == nil {
 						input = map[string]any{}
+					} else if strict {
+						if _, err := json.Marshal(input); err != nil {
+							return nil, &Error{
+								Kind:     ErrKindInvalidRequest,
+								Provider: ProviderAnthropic,
+								Message:  fmt.Sprintf("failed to serialize arguments for tool %q: %v", tc.Name, err),
+								Err:      err,
+							}
+						}
 					}
 					blocks = append(blocks, map[string]any{
 						"type":  "tool_use",
@@ -1343,12 +1588,14 @@ func buildAnthropicPayload(req ChatRequest, stream bool, thinking *ThinkingOptio
 	if thinking != nil && thinking.Provider == ProviderAnthropic {
 		budget = thinking.BudgetTokens
 	}
-	maxTokens := uint32(defaultAnthropicMaxTokens)
-	if req.MaxTokens != nil && *req.MaxTokens > 0 {
+	var maxTokens uint32
+	if req.MaxTokens != nil {
 		maxTokens = *req.MaxTokens
-	}
-	if budget > 0 && maxTokens <= budget {
-		maxTokens = budget + 1024
+	} else {
+		maxTokens = uint32(defaultAnthropicMaxTokens)
+		if budget > 0 && maxTokens <= budget {
+			maxTokens = budget + 1024
+		}
 	}
 
 	payload := map[string]any{
@@ -1380,10 +1627,10 @@ func buildAnthropicPayload(req ChatRequest, stream bool, thinking *ThinkingOptio
 		}
 		payload["tools"] = tools
 	}
-	return payload
+	return payload, nil
 }
 
-func buildGeminiPayload(req ChatRequest, thinking *ThinkingOptions) map[string]any {
+func buildGeminiPayload(req ChatRequest, thinking *ThinkingOptions, strict bool) (map[string]any, error) {
 	var systemParts []string
 	if sys := strings.TrimSpace(req.System); sys != "" {
 		systemParts = append(systemParts, sys)
@@ -1414,6 +1661,15 @@ func buildGeminiPayload(req ChatRequest, thinking *ThinkingOptions) map[string]a
 				args := tc.Arguments
 				if args == nil {
 					args = map[string]any{}
+				} else if strict {
+					if _, err := json.Marshal(args); err != nil {
+						return nil, &Error{
+							Kind:     ErrKindInvalidRequest,
+							Provider: ProviderGemini,
+							Message:  fmt.Sprintf("failed to serialize arguments for tool %q: %v", tc.Name, err),
+							Err:      err,
+						}
+					}
 				}
 				parts = append(parts, map[string]any{
 					"functionCall": map[string]any{
@@ -1427,7 +1683,7 @@ func buildGeminiPayload(req ChatRequest, thinking *ThinkingOptions) map[string]a
 			}
 		case RoleTool:
 			var respVal any
-			if err := json.Unmarshal([]byte(msg.Content), &respVal); err != nil {
+			if err := decodeJSONValue([]byte(msg.Content), &respVal); err != nil {
 				respVal = map[string]any{"result": msg.Content}
 			} else if _, isObj := respVal.(map[string]any); !isObj {
 				respVal = map[string]any{"result": respVal}
@@ -1463,11 +1719,7 @@ func buildGeminiPayload(req ChatRequest, thinking *ThinkingOptions) map[string]a
 		genCfg["temperature"] = *req.Temperature
 	}
 	if req.MaxTokens != nil {
-		maxOut := *req.MaxTokens
-		if thinking != nil && thinking.Provider == ProviderGemini && thinking.BudgetTokens > 0 && maxOut <= thinking.BudgetTokens {
-			maxOut = thinking.BudgetTokens + 1024
-		}
-		genCfg["maxOutputTokens"] = maxOut
+		genCfg["maxOutputTokens"] = *req.MaxTokens
 	}
 	if thinking != nil && thinking.Provider == ProviderGemini {
 		genCfg["thinkingConfig"] = map[string]any{
@@ -1489,7 +1741,91 @@ func buildGeminiPayload(req ChatRequest, thinking *ThinkingOptions) map[string]a
 		}
 		payload["tools"] = []map[string]any{{"functionDeclarations": decls}}
 	}
-	return payload
+	return payload, nil
+}
+
+type anthropicBlockState struct {
+	blockType string
+	text      strings.Builder
+	thinking  strings.Builder
+	signature strings.Builder
+	data      string
+	toolCall  *ToolCall
+}
+
+type anthropicBlockAccumulator struct {
+	blocksByIndex map[int]*anthropicBlockState
+	totalBytes    int
+}
+
+func newAnthropicBlockAccumulator() *anthropicBlockAccumulator {
+	return &anthropicBlockAccumulator{blocksByIndex: make(map[int]*anthropicBlockState)}
+}
+
+func (a *anthropicBlockAccumulator) getOrCreate(idx int, blockType string) *anthropicBlockState {
+	if b, ok := a.blocksByIndex[idx]; ok {
+		if b.blockType == "" {
+			b.blockType = blockType
+		}
+		return b
+	}
+	b := &anthropicBlockState{blockType: blockType}
+	a.blocksByIndex[idx] = b
+	return b
+}
+
+func (a *anthropicBlockAccumulator) addBytes(n int) error {
+	if n <= 0 {
+		return nil
+	}
+	a.totalBytes += n
+	if a.totalBytes > maxResponseBodyBytes {
+		return &Error{
+			Kind:     ErrKindProviderAPI,
+			Provider: ProviderAnthropic,
+			Message:  fmt.Sprintf("AI provider %q stream content exceeded %d bytes", ProviderAnthropic, maxResponseBodyBytes),
+		}
+	}
+	return nil
+}
+
+func (a *anthropicBlockAccumulator) blocks() []ContentBlock {
+	if len(a.blocksByIndex) == 0 {
+		return nil
+	}
+	indices := sortedMapKeys(a.blocksByIndex)
+	out := make([]ContentBlock, 0, len(indices))
+	for _, idx := range indices {
+		b := a.blocksByIndex[idx]
+		switch b.blockType {
+		case "thinking":
+			out = append(out, ContentBlock{
+				Type:      "thinking",
+				Thinking:  b.thinking.String(),
+				Signature: b.signature.String(),
+			})
+		case "redacted_thinking":
+			out = append(out, ContentBlock{
+				Type: "redacted_thinking",
+				Data: b.data,
+			})
+		case "text":
+			out = append(out, ContentBlock{
+				Type: "text",
+				Text: b.text.String(),
+			})
+		case "tool_use":
+			if b.toolCall != nil {
+				out = append(out, ContentBlock{
+					Type:  "tool_use",
+					ID:    b.toolCall.ID,
+					Name:  b.toolCall.Name,
+					Input: b.toolCall.Arguments,
+				})
+			}
+		}
+	}
+	return out
 }
 
 type toolAccumulator struct {
@@ -1548,18 +1884,51 @@ func (a *toolAccumulator) take(idx int) (*partialToolCall, bool) {
 }
 
 type partialToolCall struct {
-	id       string
-	name     strings.Builder
-	argsJSON strings.Builder
+	id            string
+	name          strings.Builder
+	argsJSON      strings.Builder
+	startInput    map[string]any
+	hasStartInput bool
+}
+
+func decodeJSONValue(raw []byte, dst any) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		if err == nil {
+			return errors.New("unexpected trailing JSON token")
+		}
+		return err
+	}
+	return nil
+}
+
+func decodeJSONObject(raw []byte) (map[string]any, error) {
+	var obj map[string]any
+	if err := decodeJSONValue(raw, &obj); err != nil {
+		return nil, err
+	}
+	if obj == nil {
+		return nil, errors.New("expected JSON object, got null")
+	}
+	return obj, nil
 }
 
 func parseToolArgumentsJSON(provider ProviderID, toolName, raw string) (map[string]any, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return map[string]any{}, nil
+		return nil, &Error{
+			Kind:     ErrKindProviderAPI,
+			Provider: provider,
+			Message:  fmt.Sprintf("AI provider %q returned empty JSON arguments for tool %q", provider, toolName),
+		}
 	}
-	var args map[string]any
-	if err := json.Unmarshal([]byte(trimmed), &args); err != nil {
+	args, err := decodeJSONObject([]byte(trimmed))
+	if err != nil {
 		return nil, &Error{
 			Kind:     ErrKindProviderAPI,
 			Provider: provider,
@@ -1567,25 +1936,34 @@ func parseToolArgumentsJSON(provider ProviderID, toolName, raw string) (map[stri
 			Err:      err,
 		}
 	}
-	if args == nil {
-		return nil, &Error{
-			Kind:     ErrKindProviderAPI,
-			Provider: provider,
-			Message:  fmt.Sprintf("AI provider %q returned non-object JSON arguments for tool %q", provider, toolName),
-		}
-	}
 	return args, nil
 }
 
 func (p *partialToolCall) finish(provider ProviderID) (ToolCall, error) {
+	name := strings.TrimSpace(p.name.String())
+	if name == "" {
+		return ToolCall{}, &Error{
+			Kind:     ErrKindProviderAPI,
+			Provider: provider,
+			Message:  fmt.Sprintf("AI provider %q returned tool call with empty name", provider),
+		}
+	}
 	id := p.id
 	if id == "" {
 		id = "call_" + strings.ReplaceAll(uuid.NewString(), "-", "")
 	}
-	name := p.name.String()
-	args, err := parseToolArgumentsJSON(provider, name, p.argsJSON.String())
-	if err != nil {
-		return ToolCall{}, err
+	rawArgs := strings.TrimSpace(p.argsJSON.String())
+	var (
+		args map[string]any
+		err  error
+	)
+	if rawArgs == "" && provider == ProviderAnthropic && p.hasStartInput {
+		args = p.startInput
+	} else {
+		args, err = parseToolArgumentsJSON(provider, name, rawArgs)
+		if err != nil {
+			return ToolCall{}, err
+		}
 	}
 	return ToolCall{
 		ID:        id,
@@ -1594,7 +1972,7 @@ func (p *partialToolCall) finish(provider ProviderID) (ToolCall, error) {
 	}, nil
 }
 
-func extractStreamError(provider ProviderID, errVal any) error {
+func extractProviderError(provider ProviderID, errVal any, stream bool) error {
 	var msg string
 	var status int
 	switch v := errVal.(type) {
@@ -1619,43 +1997,140 @@ func extractStreamError(provider ProviderID, errVal any) error {
 		msg = truncateBody(fmt.Sprint(v))
 	}
 	if msg == "" {
-		msg = "upstream stream error"
+		if stream {
+			msg = "upstream stream error"
+		} else {
+			msg = "upstream provider error"
+		}
+	}
+	prefix := "error"
+	if stream {
+		prefix = "stream error"
 	}
 	return &Error{
 		Kind:           ErrKindProviderAPI,
 		Provider:       provider,
 		HTTPStatusCode: status,
-		Message:        fmt.Sprintf("AI provider %q stream error: %s", provider, msg),
+		Message:        fmt.Sprintf("AI provider %q %s: %s", provider, prefix, msg),
 	}
 }
 
+func parseGeminiFunctionCall(fc map[string]any) (ToolCall, error) {
+	name := strings.TrimSpace(asString(fc["name"]))
+	if name == "" {
+		return ToolCall{}, &Error{
+			Kind:     ErrKindProviderAPI,
+			Provider: ProviderGemini,
+			Message:  `AI provider "gemini" returned functionCall with empty name`,
+		}
+	}
+	var args map[string]any
+	if rawArgs, hasArgs := fc["args"]; hasArgs {
+		m, ok := rawArgs.(map[string]any)
+		if !ok || m == nil {
+			return ToolCall{}, &Error{
+				Kind:     ErrKindProviderAPI,
+				Provider: ProviderGemini,
+				Message:  fmt.Sprintf("AI provider \"gemini\" returned non-object args for functionCall %q", name),
+			}
+		}
+		args = m
+	} else {
+		args = map[string]any{}
+	}
+	return ToolCall{
+		ID:        "call_" + strings.ReplaceAll(uuid.NewString(), "-", ""),
+		Name:      name,
+		Arguments: args,
+	}, nil
+}
+
 func parseCompletionResponse(provider ProviderID, model string, body map[string]any) (*ChatResponse, error) {
+	if body == nil {
+		return nil, &Error{
+			Kind:     ErrKindProviderAPI,
+			Provider: provider,
+			Message:  fmt.Sprintf("AI provider %q returned empty response envelope", provider),
+		}
+	}
+
 	switch provider {
 	case ProviderAnthropic:
+		if asString(body["type"]) == "error" || body["error"] != nil {
+			errVal := body["error"]
+			if errVal == nil {
+				errVal = body
+			}
+			return nil, extractProviderError(ProviderAnthropic, errVal, false)
+		}
+		rawContent, hasContent := body["content"]
+		if !hasContent {
+			return nil, &Error{
+				Kind:     ErrKindProviderAPI,
+				Provider: ProviderAnthropic,
+				Message:  `AI provider "anthropic" response missing content array`,
+			}
+		}
+		blocks, ok := rawContent.([]any)
+		if !ok {
+			return nil, &Error{
+				Kind:     ErrKindProviderAPI,
+				Provider: ProviderAnthropic,
+				Message:  `AI provider "anthropic" response has non-array content field`,
+			}
+		}
 		var text, reasoning strings.Builder
 		var toolCalls []ToolCall
-		if blocks, ok := body["content"].([]any); ok {
-			for _, raw := range blocks {
-				block, ok := raw.(map[string]any)
-				if !ok {
-					continue
+		contentBlocks := make([]ContentBlock, 0, len(blocks))
+		for _, raw := range blocks {
+			block, ok := raw.(map[string]any)
+			if !ok {
+				return nil, &Error{
+					Kind:     ErrKindProviderAPI,
+					Provider: ProviderAnthropic,
+					Message:  `AI provider "anthropic" content array contains non-object block`,
 				}
-				switch asString(block["type"]) {
-				case "text":
-					text.WriteString(asString(block["text"]))
-				case "thinking":
-					reasoning.WriteString(asString(block["thinking"]))
-				case "tool_use":
-					id := asString(block["id"])
-					name := asString(block["name"])
-					if id != "" && name != "" {
-						args, _ := block["input"].(map[string]any)
-						if args == nil {
-							args = map[string]any{}
-						}
-						toolCalls = append(toolCalls, ToolCall{ID: id, Name: name, Arguments: args})
+			}
+			switch asString(block["type"]) {
+			case "text":
+				t := asString(block["text"])
+				text.WriteString(t)
+				contentBlocks = append(contentBlocks, ContentBlock{Type: "text", Text: t})
+			case "thinking":
+				t := asString(block["thinking"])
+				sig := asString(block["signature"])
+				reasoning.WriteString(t)
+				contentBlocks = append(contentBlocks, ContentBlock{Type: "thinking", Thinking: t, Signature: sig})
+			case "redacted_thinking":
+				contentBlocks = append(contentBlocks, ContentBlock{Type: "redacted_thinking", Data: asString(block["data"])})
+			case "tool_use":
+				id := strings.TrimSpace(asString(block["id"]))
+				name := strings.TrimSpace(asString(block["name"]))
+				if id == "" || name == "" {
+					return nil, &Error{
+						Kind:     ErrKindProviderAPI,
+						Provider: ProviderAnthropic,
+						Message:  `AI provider "anthropic" returned tool_use block missing id or name`,
 					}
 				}
+				rawInput, hasInput := block["input"]
+				if !hasInput {
+					return nil, &Error{
+						Kind:     ErrKindProviderAPI,
+						Provider: ProviderAnthropic,
+						Message:  fmt.Sprintf("AI provider \"anthropic\" returned tool_use %q missing input object", name),
+					}
+				}
+				args, ok := rawInput.(map[string]any)
+				if !ok || args == nil {
+					return nil, &Error{
+						Kind:     ErrKindProviderAPI,
+						Provider: ProviderAnthropic,
+						Message:  fmt.Sprintf("AI provider \"anthropic\" returned non-object input for tool_use %q", name),
+					}
+				}
+				toolCalls = append(toolCalls, ToolCall{ID: id, Name: name, Arguments: args})
+				contentBlocks = append(contentBlocks, ContentBlock{Type: "tool_use", ID: id, Name: name, Input: args})
 			}
 		}
 		var usage *TokenUsage
@@ -1669,51 +2144,123 @@ func parseCompletionResponse(provider ProviderID, model string, body map[string]
 			m = model
 		}
 		return &ChatResponse{
-			Provider:     provider,
-			Model:        m,
-			Text:         text.String(),
-			Reasoning:    reasoning.String(),
-			ToolCalls:    toolCalls,
-			FinishReason: asString(body["stop_reason"]),
-			Usage:        usage,
+			Provider:      provider,
+			Model:         m,
+			Text:          text.String(),
+			Reasoning:     reasoning.String(),
+			ToolCalls:     toolCalls,
+			ContentBlocks: contentBlocks,
+			FinishReason:  asString(body["stop_reason"]),
+			Usage:         usage,
 		}, nil
 
 	case ProviderGemini:
+		if errVal, ok := body["error"]; ok && errVal != nil {
+			return nil, extractProviderError(ProviderGemini, errVal, false)
+		}
+		var blockReason string
+		if rawPF, hasPF := body["promptFeedback"]; hasPF && rawPF != nil {
+			pf, ok := rawPF.(map[string]any)
+			if !ok {
+				return nil, &Error{
+					Kind:     ErrKindProviderAPI,
+					Provider: ProviderGemini,
+					Message:  `AI provider "gemini" returned non-object promptFeedback`,
+				}
+			}
+			blockReason = strings.TrimSpace(asString(pf["blockReason"]))
+		}
+
 		var text, reasoning strings.Builder
 		var toolCalls []ToolCall
 		var finishReason string
-		if candidates, ok := body["candidates"].([]any); ok && len(candidates) > 0 {
-			if cand, ok := candidates[0].(map[string]any); ok {
+		var hasCandidates bool
+
+		if rawCands, exists := body["candidates"]; exists && rawCands != nil {
+			candidates, ok := rawCands.([]any)
+			if !ok {
+				return nil, &Error{
+					Kind:     ErrKindProviderAPI,
+					Provider: ProviderGemini,
+					Message:  `AI provider "gemini" returned non-array candidates`,
+				}
+			}
+			if len(candidates) > 0 {
+				hasCandidates = true
+				cand, ok := candidates[0].(map[string]any)
+				if !ok {
+					return nil, &Error{
+						Kind:     ErrKindProviderAPI,
+						Provider: ProviderGemini,
+						Message:  `AI provider "gemini" returned non-object candidate`,
+					}
+				}
 				finishReason = asString(cand["finishReason"])
-				if content, ok := cand["content"].(map[string]any); ok {
-					if parts, ok := content["parts"].([]any); ok {
+				if rawContent, hasContent := cand["content"]; hasContent && rawContent != nil {
+					content, ok := rawContent.(map[string]any)
+					if !ok {
+						return nil, &Error{
+							Kind:     ErrKindProviderAPI,
+							Provider: ProviderGemini,
+							Message:  `AI provider "gemini" returned non-object candidate content`,
+						}
+					}
+					if rawParts, hasParts := content["parts"]; hasParts && rawParts != nil {
+						parts, ok := rawParts.([]any)
+						if !ok {
+							return nil, &Error{
+								Kind:     ErrKindProviderAPI,
+								Provider: ProviderGemini,
+								Message:  `AI provider "gemini" returned non-array content parts`,
+							}
+						}
 						for _, raw := range parts {
 							part, ok := raw.(map[string]any)
 							if !ok {
-								continue
+								return nil, &Error{
+									Kind:     ErrKindProviderAPI,
+									Provider: ProviderGemini,
+									Message:  `AI provider "gemini" content parts contains non-object item`,
+								}
 							}
 							if thought, _ := part["thought"].(bool); thought {
 								reasoning.WriteString(asString(part["text"]))
 							} else if t := asString(part["text"]); t != "" {
 								text.WriteString(t)
-							} else if fc, ok := part["functionCall"].(map[string]any); ok {
-								if name := asString(fc["name"]); name != "" {
-									args, _ := fc["args"].(map[string]any)
-									if args == nil {
-										args = map[string]any{}
+							} else if rawFC, hasFC := part["functionCall"]; hasFC && rawFC != nil {
+								fc, ok := rawFC.(map[string]any)
+								if !ok {
+									return nil, &Error{
+										Kind:     ErrKindProviderAPI,
+										Provider: ProviderGemini,
+										Message:  `AI provider "gemini" returned non-object functionCall`,
 									}
-									toolCalls = append(toolCalls, ToolCall{
-										ID:        "call_" + strings.ReplaceAll(uuid.NewString(), "-", ""),
-										Name:      name,
-										Arguments: args,
-									})
 								}
+								tc, err := parseGeminiFunctionCall(fc)
+								if err != nil {
+									return nil, err
+								}
+								toolCalls = append(toolCalls, tc)
 							}
 						}
 					}
 				}
 			}
 		}
+
+		if !hasCandidates {
+			if blockReason == "" {
+				return nil, &Error{
+					Kind:     ErrKindProviderAPI,
+					Provider: ProviderGemini,
+					Message:  `AI provider "gemini" response missing candidates and promptFeedback.blockReason`,
+				}
+			}
+			finishReason = blockReason
+		} else if finishReason == "" && blockReason != "" {
+			finishReason = blockReason
+		}
+
 		var usage *TokenUsage
 		if u, ok := body["usageMetadata"].(map[string]any); ok {
 			in := asUint64(u["promptTokenCount"])
@@ -1735,39 +2282,119 @@ func parseCompletionResponse(provider ProviderID, model string, body map[string]
 		}, nil
 
 	default:
-		var text, reasoning, finishReason string
-		var toolCalls []ToolCall
-		if choices, ok := body["choices"].([]any); ok && len(choices) > 0 {
-			if ch, ok := choices[0].(map[string]any); ok {
-				finishReason = asString(ch["finish_reason"])
-				if msg, ok := ch["message"].(map[string]any); ok {
-					text = asString(msg["content"])
-					reasoning = asString(msg["reasoning_content"])
-					if reasoning == "" {
-						reasoning = asString(msg["reasoning"])
-					}
-					if calls, ok := msg["tool_calls"].([]any); ok {
-						for _, raw := range calls {
-							item, ok := raw.(map[string]any)
-							if !ok {
-								continue
-							}
-							id := asString(item["id"])
-							fn, _ := item["function"].(map[string]any)
-							name := asString(fn["name"])
-							if id == "" || name == "" {
-								continue
-							}
-							args, err := parseToolArgumentsJSON(provider, name, asString(fn["arguments"]))
-							if err != nil {
-								return nil, err
-							}
-							toolCalls = append(toolCalls, ToolCall{ID: id, Name: name, Arguments: args})
-						}
-					}
-				}
+		if errVal, ok := body["error"]; ok && errVal != nil {
+			return nil, extractProviderError(provider, errVal, false)
+		}
+		rawChoices, hasChoices := body["choices"]
+		if !hasChoices {
+			return nil, &Error{
+				Kind:     ErrKindProviderAPI,
+				Provider: provider,
+				Message:  fmt.Sprintf("AI provider %q response missing choices array", provider),
 			}
 		}
+		choices, ok := rawChoices.([]any)
+		if !ok || len(choices) == 0 {
+			return nil, &Error{
+				Kind:     ErrKindProviderAPI,
+				Provider: provider,
+				Message:  fmt.Sprintf("AI provider %q response has empty or non-array choices", provider),
+			}
+		}
+		ch, ok := choices[0].(map[string]any)
+		if !ok {
+			return nil, &Error{
+				Kind:     ErrKindProviderAPI,
+				Provider: provider,
+				Message:  fmt.Sprintf("AI provider %q response has non-object choice", provider),
+			}
+		}
+		msg, ok := ch["message"].(map[string]any)
+		if !ok {
+			return nil, &Error{
+				Kind:     ErrKindProviderAPI,
+				Provider: provider,
+				Message:  fmt.Sprintf("AI provider %q response choice missing message object", provider),
+			}
+		}
+
+		var text, reasoning string
+		var toolCalls []ToolCall
+		finishReason := asString(ch["finish_reason"])
+		if rawContent, hasContent := msg["content"]; hasContent && rawContent != nil {
+			s, ok := rawContent.(string)
+			if !ok {
+				return nil, &Error{
+					Kind:     ErrKindProviderAPI,
+					Provider: provider,
+					Message:  fmt.Sprintf("AI provider %q response message has non-string content", provider),
+				}
+			}
+			text = s
+		}
+		reasoning = asString(msg["reasoning_content"])
+		if reasoning == "" {
+			reasoning = asString(msg["reasoning"])
+		}
+		if rawCalls, hasCalls := msg["tool_calls"]; hasCalls && rawCalls != nil {
+			calls, ok := rawCalls.([]any)
+			if !ok {
+				return nil, &Error{
+					Kind:     ErrKindProviderAPI,
+					Provider: provider,
+					Message:  fmt.Sprintf("AI provider %q response message has non-array tool_calls", provider),
+				}
+			}
+			for _, raw := range calls {
+				item, ok := raw.(map[string]any)
+				if !ok {
+					return nil, &Error{
+						Kind:     ErrKindProviderAPI,
+						Provider: provider,
+						Message:  fmt.Sprintf("AI provider %q tool_calls contains non-object item", provider),
+					}
+				}
+				id := strings.TrimSpace(asString(item["id"]))
+				fn, ok := item["function"].(map[string]any)
+				if !ok {
+					return nil, &Error{
+						Kind:     ErrKindProviderAPI,
+						Provider: provider,
+						Message:  fmt.Sprintf("AI provider %q tool call missing function object", provider),
+					}
+				}
+				name := strings.TrimSpace(asString(fn["name"]))
+				if id == "" || name == "" {
+					return nil, &Error{
+						Kind:     ErrKindProviderAPI,
+						Provider: provider,
+						Message:  fmt.Sprintf("AI provider %q tool call missing id or function name", provider),
+					}
+				}
+				rawArgs, hasArgs := fn["arguments"]
+				if !hasArgs {
+					return nil, &Error{
+						Kind:     ErrKindProviderAPI,
+						Provider: provider,
+						Message:  fmt.Sprintf("AI provider %q tool call %q missing arguments string", provider, name),
+					}
+				}
+				argStr, ok := rawArgs.(string)
+				if !ok {
+					return nil, &Error{
+						Kind:     ErrKindProviderAPI,
+						Provider: provider,
+						Message:  fmt.Sprintf("AI provider %q tool call %q has non-string arguments", provider, name),
+					}
+				}
+				args, err := parseToolArgumentsJSON(provider, name, argStr)
+				if err != nil {
+					return nil, err
+				}
+				toolCalls = append(toolCalls, ToolCall{ID: id, Name: name, Arguments: args})
+			}
+		}
+
 		var usage *TokenUsage
 		if u, ok := body["usage"].(map[string]any); ok {
 			in := asUint64(u["prompt_tokens"])
@@ -1796,7 +2423,7 @@ func parseCompletionResponse(provider ProviderID, model string, body map[string]
 
 func parseOpenAISSEChunk(provider ProviderID, value map[string]any, pending *toolAccumulator, lastFinishReason *string) ([]StreamEvent, error) {
 	if errVal, ok := value["error"]; ok && errVal != nil {
-		return nil, extractStreamError(provider, errVal)
+		return nil, extractProviderError(provider, errVal, true)
 	}
 	var out []StreamEvent
 	if u, ok := value["usage"].(map[string]any); ok {
@@ -1837,33 +2464,54 @@ func parseOpenAISSEChunk(provider ProviderID, value map[string]any, pending *too
 	if text := asString(delta["content"]); text != "" {
 		out = append(out, StreamEvent{Type: EventTextDelta, Delta: text})
 	}
-	if calls, ok := delta["tool_calls"].([]any); ok {
+	if rawCalls, hasCalls := delta["tool_calls"]; hasCalls && rawCalls != nil {
+		calls, ok := rawCalls.([]any)
+		if !ok {
+			return out, &Error{
+				Kind:     ErrKindProviderAPI,
+				Provider: provider,
+				Message:  fmt.Sprintf("AI provider %q stream delta has non-array tool_calls", provider),
+			}
+		}
 		for _, raw := range calls {
 			call, ok := raw.(map[string]any)
 			if !ok {
-				continue
+				return out, &Error{
+					Kind:     ErrKindProviderAPI,
+					Provider: provider,
+					Message:  fmt.Sprintf("AI provider %q stream tool_calls contains non-object item", provider),
+				}
+			}
+			var callID string
+			if rawID, hasID := call["id"]; hasID && rawID != nil {
+				s, ok := rawID.(string)
+				if !ok {
+					return out, &Error{
+						Kind:     ErrKindProviderAPI,
+						Provider: provider,
+						Message:  fmt.Sprintf("AI provider %q stream tool_call has non-string id", provider),
+					}
+				}
+				callID = s
 			}
 			var idx int
 			if rawIdx, hasIdx := call["index"]; hasIdx && rawIdx != nil {
-				idx = int(asUint64(rawIdx))
-			} else {
-				callID := asString(call["id"])
+				parsedIdx, ok := parseNonNegativeInt(rawIdx)
+				if !ok {
+					return out, &Error{
+						Kind:     ErrKindProviderAPI,
+						Provider: provider,
+						Message:  fmt.Sprintf("AI provider %q stream tool_call has invalid index", provider),
+					}
+				}
+				idx = parsedIdx
+			} else if callID != "" {
 				idx = -1
-				if callID != "" {
-					for k, existing := range pending.calls {
-						if existing.id == callID {
-							idx = k
-							break
-						}
+				for k, existing := range pending.calls {
+					if existing.id == callID {
+						idx = k
+						break
 					}
-				} else if len(pending.calls) > 0 {
-					maxIdx := -1
-					for k := range pending.calls {
-						if k > maxIdx {
-							maxIdx = k
-						}
-					}
-					idx = maxIdx
 				}
 				if idx < 0 {
 					idx = 0
@@ -1874,31 +2522,74 @@ func parseOpenAISSEChunk(provider ProviderID, value map[string]any, pending *too
 						idx++
 					}
 				}
+			} else {
+				switch len(pending.calls) {
+				case 0:
+					idx = 0
+				case 1:
+					for k := range pending.calls {
+						idx = k
+					}
+				default:
+					return out, &Error{
+						Kind:     ErrKindProviderAPI,
+						Provider: provider,
+						Message:  fmt.Sprintf("AI provider %q returned ambiguous tool_call fragment missing both index and id with %d pending calls", provider, len(pending.calls)),
+					}
+				}
 			}
 			entry, err := pending.getOrCreate(provider, idx)
 			if err != nil {
 				return out, err
 			}
-			if id := asString(call["id"]); id != "" {
-				if diff := len(id) - len(entry.id); diff > 0 {
+			if callID != "" {
+				if diff := len(callID) - len(entry.id); diff > 0 {
 					if err := pending.addBytes(provider, diff); err != nil {
 						return out, err
 					}
 				}
-				entry.id = id
+				entry.id = callID
 			}
-			if fn, ok := call["function"].(map[string]any); ok {
-				if name := asString(fn["name"]); name != "" {
-					if err := pending.addBytes(provider, len(name)); err != nil {
-						return out, err
+			if rawFn, hasFn := call["function"]; hasFn && rawFn != nil {
+				fn, ok := rawFn.(map[string]any)
+				if !ok {
+					return out, &Error{
+						Kind:     ErrKindProviderAPI,
+						Provider: provider,
+						Message:  fmt.Sprintf("AI provider %q stream tool_call has non-object function", provider),
 					}
-					entry.name.WriteString(name)
 				}
-				if args := asString(fn["arguments"]); args != "" {
-					if err := pending.addBytes(provider, len(args)); err != nil {
-						return out, err
+				if rawName, hasName := fn["name"]; hasName && rawName != nil {
+					name, ok := rawName.(string)
+					if !ok {
+						return out, &Error{
+							Kind:     ErrKindProviderAPI,
+							Provider: provider,
+							Message:  fmt.Sprintf("AI provider %q stream tool_call has non-string function name", provider),
+						}
 					}
-					entry.argsJSON.WriteString(args)
+					if name != "" {
+						if err := pending.addBytes(provider, len(name)); err != nil {
+							return out, err
+						}
+						entry.name.WriteString(name)
+					}
+				}
+				if rawArgs, hasArgs := fn["arguments"]; hasArgs && rawArgs != nil {
+					args, ok := rawArgs.(string)
+					if !ok {
+						return out, &Error{
+							Kind:     ErrKindProviderAPI,
+							Provider: provider,
+							Message:  fmt.Sprintf("AI provider %q stream tool_call has non-string function arguments", provider),
+						}
+					}
+					if args != "" {
+						if err := pending.addBytes(provider, len(args)); err != nil {
+							return out, err
+						}
+						entry.argsJSON.WriteString(args)
+					}
 				}
 			}
 		}
@@ -1909,9 +2600,10 @@ func parseOpenAISSEChunk(provider ProviderID, value map[string]any, pending *too
 func parseAnthropicSSEChunk(
 	value map[string]any,
 	pending *toolAccumulator,
+	blocks *anthropicBlockAccumulator,
 	inputTokens *uint64,
 	lastFinishReason *string,
-) ([]StreamEvent, error) {
+) ([]StreamEvent, bool, error) {
 	var out []StreamEvent
 	switch asString(value["type"]) {
 	case "error":
@@ -1919,7 +2611,7 @@ func parseAnthropicSSEChunk(
 		if errVal == nil {
 			errVal = value
 		}
-		return nil, extractStreamError(ProviderAnthropic, errVal)
+		return nil, false, extractProviderError(ProviderAnthropic, errVal, true)
 	case "message_start":
 		if msg, ok := value["message"].(map[string]any); ok {
 			if u, ok := msg["usage"].(map[string]any); ok {
@@ -1928,27 +2620,74 @@ func parseAnthropicSSEChunk(
 		}
 	case "content_block_start":
 		idx := int(asUint64(value["index"]))
-		if block, ok := value["content_block"].(map[string]any); ok && asString(block["type"]) == "tool_use" {
-			entry, err := pending.getOrCreate(ProviderAnthropic, idx)
-			if err != nil {
-				return out, err
-			}
-			if id := asString(block["id"]); id != "" {
-				if diff := len(id) - len(entry.id); diff > 0 {
-					if err := pending.addBytes(ProviderAnthropic, diff); err != nil {
-						return out, err
+		if block, ok := value["content_block"].(map[string]any); ok {
+			switch asString(block["type"]) {
+			case "thinking":
+				st := blocks.getOrCreate(idx, "thinking")
+				if t := asString(block["thinking"]); t != "" {
+					if err := blocks.addBytes(len(t)); err != nil {
+						return out, false, err
 					}
+					st.thinking.WriteString(t)
+					out = append(out, StreamEvent{Type: EventReasoningDelta, Delta: t})
 				}
-				entry.id = id
-			}
-			if name := asString(block["name"]); name != "" {
-				if diff := len(name) - entry.name.Len(); diff > 0 {
-					if err := pending.addBytes(ProviderAnthropic, diff); err != nil {
-						return out, err
+				if sig := asString(block["signature"]); sig != "" {
+					if err := blocks.addBytes(len(sig)); err != nil {
+						return out, false, err
 					}
+					st.signature.WriteString(sig)
 				}
-				entry.name.Reset()
-				entry.name.WriteString(name)
+			case "redacted_thinking":
+				st := blocks.getOrCreate(idx, "redacted_thinking")
+				data := asString(block["data"])
+				if err := blocks.addBytes(len(data)); err != nil {
+					return out, false, err
+				}
+				st.data = data
+			case "text":
+				st := blocks.getOrCreate(idx, "text")
+				if t := asString(block["text"]); t != "" {
+					if err := blocks.addBytes(len(t)); err != nil {
+						return out, false, err
+					}
+					st.text.WriteString(t)
+					out = append(out, StreamEvent{Type: EventTextDelta, Delta: t})
+				}
+			case "tool_use":
+				blocks.getOrCreate(idx, "tool_use")
+				entry, err := pending.getOrCreate(ProviderAnthropic, idx)
+				if err != nil {
+					return out, false, err
+				}
+				if id := asString(block["id"]); id != "" {
+					if diff := len(id) - len(entry.id); diff > 0 {
+						if err := pending.addBytes(ProviderAnthropic, diff); err != nil {
+							return out, false, err
+						}
+					}
+					entry.id = id
+				}
+				if name := asString(block["name"]); name != "" {
+					if diff := len(name) - entry.name.Len(); diff > 0 {
+						if err := pending.addBytes(ProviderAnthropic, diff); err != nil {
+							return out, false, err
+						}
+					}
+					entry.name.Reset()
+					entry.name.WriteString(name)
+				}
+				if rawInput, hasInput := block["input"]; hasInput {
+					inp, ok := rawInput.(map[string]any)
+					if !ok || inp == nil {
+						return out, false, &Error{
+							Kind:     ErrKindProviderAPI,
+							Provider: ProviderAnthropic,
+							Message:  `AI provider "anthropic" content_block_start tool_use has non-object input`,
+						}
+					}
+					entry.startInput = inp
+					entry.hasStartInput = true
+				}
 			}
 		}
 	case "content_block_delta":
@@ -1957,19 +2696,47 @@ func parseAnthropicSSEChunk(
 			switch asString(delta["type"]) {
 			case "text_delta":
 				if t := asString(delta["text"]); t != "" {
+					st := blocks.getOrCreate(idx, "text")
+					if err := blocks.addBytes(len(t)); err != nil {
+						return out, false, err
+					}
+					st.text.WriteString(t)
 					out = append(out, StreamEvent{Type: EventTextDelta, Delta: t})
 				}
 			case "thinking_delta":
 				if t := asString(delta["thinking"]); t != "" {
+					st := blocks.getOrCreate(idx, "thinking")
+					if err := blocks.addBytes(len(t)); err != nil {
+						return out, false, err
+					}
+					st.thinking.WriteString(t)
 					out = append(out, StreamEvent{Type: EventReasoningDelta, Delta: t})
 				}
+			case "signature_delta":
+				if sig := asString(delta["signature"]); sig != "" {
+					st := blocks.getOrCreate(idx, "thinking")
+					if err := blocks.addBytes(len(sig)); err != nil {
+						return out, false, err
+					}
+					st.signature.WriteString(sig)
+				}
 			case "input_json_delta":
-				if partial := asString(delta["partial_json"]); partial != "" {
-					if entry, ok := pending.calls[idx]; ok {
-						if err := pending.addBytes(ProviderAnthropic, len(partial)); err != nil {
-							return out, err
+				if rawPartial, hasPartial := delta["partial_json"]; hasPartial && rawPartial != nil {
+					partial, ok := rawPartial.(string)
+					if !ok {
+						return out, false, &Error{
+							Kind:     ErrKindProviderAPI,
+							Provider: ProviderAnthropic,
+							Message:  `AI provider "anthropic" input_json_delta has non-string partial_json`,
 						}
-						entry.argsJSON.WriteString(partial)
+					}
+					if partial != "" {
+						if entry, ok := pending.calls[idx]; ok {
+							if err := pending.addBytes(ProviderAnthropic, len(partial)); err != nil {
+								return out, false, err
+							}
+							entry.argsJSON.WriteString(partial)
+						}
 					}
 				}
 			}
@@ -1979,8 +2746,11 @@ func parseAnthropicSSEChunk(
 		if completed, ok := pending.take(idx); ok {
 			tc, err := completed.finish(ProviderAnthropic)
 			if err != nil {
-				return out, err
+				return out, false, err
 			}
+			st := blocks.getOrCreate(idx, "tool_use")
+			tcCopy := tc
+			st.toolCall = &tcCopy
 			out = append(out, StreamEvent{Type: EventToolCall, ToolCall: &tc})
 		}
 	case "message_delta":
@@ -1997,26 +2767,73 @@ func parseAnthropicSSEChunk(
 				Usage: &TokenUsage{InputTokens: inTok, OutputTokens: outTok, TotalTokens: inTok + outTok},
 			})
 		}
+	case "message_stop":
+		if len(pending.calls) > 0 {
+			return out, false, &Error{
+				Kind:     ErrKindProviderAPI,
+				Provider: ProviderAnthropic,
+				Message:  `AI provider "anthropic" received message_stop with unclosed tool_use block`,
+			}
+		}
+		return out, true, nil
 	}
-	return out, nil
+	return out, false, nil
 }
 
-func parseGeminiSSEChunk(value map[string]any, lastFinishReason *string) ([]StreamEvent, error) {
+func parseGeminiSSEChunk(value map[string]any, lastFinishReason *string) ([]StreamEvent, bool, error) {
 	if errVal, ok := value["error"]; ok && errVal != nil {
-		return nil, extractStreamError(ProviderGemini, errVal)
+		return nil, false, extractProviderError(ProviderGemini, errVal, true)
 	}
 	var out []StreamEvent
-	if candidates, ok := value["candidates"].([]any); ok && len(candidates) > 0 {
-		if cand, ok := candidates[0].(map[string]any); ok {
-			if reason := asString(cand["finishReason"]); reason != "" {
+	var terminal bool
+
+	if rawPF, hasPF := value["promptFeedback"]; hasPF && rawPF != nil {
+		pf, ok := rawPF.(map[string]any)
+		if !ok {
+			return out, false, &Error{
+				Kind:     ErrKindProviderAPI,
+				Provider: ProviderGemini,
+				Message:  `AI provider "gemini" stream chunk has non-object promptFeedback`,
+			}
+		}
+		if reason := strings.TrimSpace(asString(pf["blockReason"])); reason != "" {
+			*lastFinishReason = reason
+			terminal = true
+		}
+	}
+
+	if rawCands, hasCands := value["candidates"]; hasCands && rawCands != nil {
+		candidates, ok := rawCands.([]any)
+		if !ok {
+			return out, false, &Error{
+				Kind:     ErrKindProviderAPI,
+				Provider: ProviderGemini,
+				Message:  `AI provider "gemini" stream chunk has non-array candidates`,
+			}
+		}
+		if len(candidates) > 0 {
+			cand, ok := candidates[0].(map[string]any)
+			if !ok {
+				return out, false, &Error{
+					Kind:     ErrKindProviderAPI,
+					Provider: ProviderGemini,
+					Message:  `AI provider "gemini" stream chunk has non-object candidate`,
+				}
+			}
+			if reason := strings.TrimSpace(asString(cand["finishReason"])); reason != "" {
 				*lastFinishReason = reason
+				terminal = true
 			}
 			if content, ok := cand["content"].(map[string]any); ok {
 				if parts, ok := content["parts"].([]any); ok {
 					for _, raw := range parts {
 						part, ok := raw.(map[string]any)
 						if !ok {
-							continue
+							return out, false, &Error{
+								Kind:     ErrKindProviderAPI,
+								Provider: ProviderGemini,
+								Message:  `AI provider "gemini" stream chunk has non-object part`,
+							}
 						}
 						if thought, _ := part["thought"].(bool); thought {
 							if t := asString(part["text"]); t != "" {
@@ -2024,19 +2841,20 @@ func parseGeminiSSEChunk(value map[string]any, lastFinishReason *string) ([]Stre
 							}
 						} else if t := asString(part["text"]); t != "" {
 							out = append(out, StreamEvent{Type: EventTextDelta, Delta: t})
-						} else if fc, ok := part["functionCall"].(map[string]any); ok {
-							if name := asString(fc["name"]); name != "" {
-								args, _ := fc["args"].(map[string]any)
-								if args == nil {
-									args = map[string]any{}
+						} else if rawFC, hasFC := part["functionCall"]; hasFC && rawFC != nil {
+							fc, ok := rawFC.(map[string]any)
+							if !ok {
+								return out, false, &Error{
+									Kind:     ErrKindProviderAPI,
+									Provider: ProviderGemini,
+									Message:  `AI provider "gemini" stream chunk has non-object functionCall`,
 								}
-								tc := ToolCall{
-									ID:        "call_" + strings.ReplaceAll(uuid.NewString(), "-", ""),
-									Name:      name,
-									Arguments: args,
-								}
-								out = append(out, StreamEvent{Type: EventToolCall, ToolCall: &tc})
 							}
+							tc, err := parseGeminiFunctionCall(fc)
+							if err != nil {
+								return out, false, err
+							}
+							out = append(out, StreamEvent{Type: EventToolCall, ToolCall: &tc})
 						}
 					}
 				}
@@ -2055,7 +2873,7 @@ func parseGeminiSSEChunk(value map[string]any, lastFinishReason *string) ([]Stre
 			Usage: &TokenUsage{InputTokens: in, OutputTokens: outTok, TotalTokens: tot},
 		})
 	}
-	return out, nil
+	return out, terminal, nil
 }
 
 func sortedMapKeys[V any](m map[int]V) []int {
@@ -2072,10 +2890,51 @@ func asString(v any) string {
 	return s
 }
 
+func parseNonNegativeInt(v any) (int, bool) {
+	switch n := v.(type) {
+	case json.Number:
+		i, err := strconv.ParseInt(n.String(), 10, 64)
+		if err != nil || i < 0 {
+			return 0, false
+		}
+		return int(i), true
+	case int:
+		if n < 0 {
+			return 0, false
+		}
+		return n, true
+	case int64:
+		if n < 0 {
+			return 0, false
+		}
+		return int(n), true
+	case uint64:
+		if n > math.MaxInt {
+			return 0, false
+		}
+		return int(n), true
+	case float64:
+		if n < 0 || math.IsNaN(n) || math.IsInf(n, 0) || math.Trunc(n) != n {
+			return 0, false
+		}
+		return int(n), true
+	default:
+		return 0, false
+	}
+}
+
 func asUint64(v any) uint64 {
 	switch n := v.(type) {
+	case json.Number:
+		if u, err := strconv.ParseUint(n.String(), 10, 64); err == nil {
+			return u
+		}
+		if f, err := n.Float64(); err == nil && f >= 0 && !math.IsNaN(f) && !math.IsInf(f, 0) {
+			return uint64(f)
+		}
+		return 0
 	case float64:
-		if n < 0 {
+		if n < 0 || math.IsNaN(n) || math.IsInf(n, 0) {
 			return 0
 		}
 		return uint64(n)

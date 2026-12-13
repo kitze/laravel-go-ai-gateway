@@ -63,6 +63,8 @@ func (r *StaticKeyResolver) WithKey(provider ProviderID, key string) *StaticKeyR
 	}
 	if trimmed := strings.TrimSpace(key); trimmed != "" {
 		copied[provider] = trimmed
+	} else {
+		delete(copied, provider)
 	}
 	return &StaticKeyResolver{keys: copied}
 }
@@ -181,25 +183,30 @@ func ResolveProvider(
 		resolver = NewEnvKeyResolver(cfg)
 	}
 
-	if selection.Provider != "" {
-		key, err := resolver.ResolveKey(ctx, userID, selection.Provider)
+	if strings.TrimSpace(string(selection.Provider)) != "" {
+		provider, err := ParseProvider(string(selection.Provider))
 		if err != nil {
-			return ResolvedProvider{}, &Error{Kind: ErrKindKeyResolver, Message: "failed to resolve AI provider key: " + err.Error(), Err: err}
+			return ResolvedProvider{}, err
+		}
+		key, err := resolver.ResolveKey(ctx, userID, provider)
+		if err != nil {
+			return ResolvedProvider{}, &Error{Kind: ErrKindKeyResolver, Provider: provider, Message: "failed to resolve AI provider key: " + err.Error(), Err: err}
 		}
 		key = strings.TrimSpace(key)
 		if key == "" {
 			return ResolvedProvider{}, &Error{
-				Kind:    ErrKindMissingAPIKey,
-				Message: fmt.Sprintf("AI provider %q is missing an API key", selection.Provider),
+				Kind:     ErrKindMissingAPIKey,
+				Provider: provider,
+				Message:  fmt.Sprintf("AI provider %q is missing an API key", provider),
 			}
 		}
 		modelID := strings.TrimSpace(selection.ModelID)
 		if modelID == "" {
-			modelID = cfg.DefaultModelFor(selection.Provider)
+			modelID = cfg.DefaultModelFor(provider)
 		}
-		intel := ResolveIntelligence(selection.Provider, modelID, selection.Intelligence)
+		intel := ResolveIntelligence(provider, modelID, selection.Intelligence)
 		return ResolvedProvider{
-			Provider:     selection.Provider,
+			Provider:     provider,
 			ModelID:      modelID,
 			Intelligence: intel,
 			APIKey:       key,
@@ -230,7 +237,7 @@ func ResolveProvider(
 	for _, provider := range searchOrder {
 		key, err := resolver.ResolveKey(ctx, userID, provider)
 		if err != nil {
-			return ResolvedProvider{}, &Error{Kind: ErrKindKeyResolver, Message: "failed to resolve AI provider key: " + err.Error(), Err: err}
+			return ResolvedProvider{}, &Error{Kind: ErrKindKeyResolver, Provider: provider, Message: "failed to resolve AI provider key: " + err.Error(), Err: err}
 		}
 		key = strings.TrimSpace(key)
 		if key != "" {
